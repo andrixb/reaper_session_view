@@ -37,12 +37,15 @@ Status: `[x]` done · `[~]` in progress / partial · `[ ]` planned
 - [ ] "Capture": send whatever played in the last N bars on a track to a slot
 - [ ] Overdub on loop (MIDI)
 
-## Phase 3: clip editing
-- [ ] Clip start, end and loop section (needs a section source; options: glue to a new file,
-      or play through hidden items instead of `CF_Preview`)
-- [ ] Fades per clip
-- [ ] Clip editor view: waveform, start/end markers, transpose (`D_PITCH`)
+## Phase 3: clip editing (v0.4)
+- [x] Clip start, end and loop section (SWS `CF_PCM_Source_SetSectionInfo` section sources)
+- [x] Reverse
+- [x] Clip editor panel (toggle Mixer / Clip): waveform, draggable start and end markers that snap to beats, beat and bar grid, playhead
+- [x] Transpose (`D_PITCH`), "Fit tempo" and "Snap to bars" helpers
+- [x] Editing a playing clip restarts it in phase on the new section
+- [ ] Fades per clip (`CF_PCM_Source_SetSectionInfo` takes a fade-in; fade-out still needed)
 - [ ] Waveform thumbnails in slots
+- [ ] Warp markers (non-linear stretching)
 
 ## Phase 4: MIDI clips
 - [ ] Check how `CF_Preview` handles MIDI sources (does MIDI reach the column track's instrument?)
@@ -50,12 +53,14 @@ Status: `[x]` done · `[~]` in progress / partial · `[ ]` planned
 - [ ] Create empty MIDI clips and edit them in REAPER's MIDI editor
 
 ## Phase 5: arrangement integration
-- [ ] Record what is launched into the arrangement (on the timeline, like Ableton's arrangement record)
-- [ ] Export scenes to the arrangement in order
-- [ ] Scene tempo and time signature (scene names like "120 BPM 4/4")
+- [x] Record what is launched into the arrangement ("Arrangement Rec": each launched clip becomes a timeline item)
+- [x] Export scenes to the arrangement in order (all scenes, or one scene from its menu)
+- [x] Scene tempo from the scene name (e.g. "Chorus 128 BPM")
+- [ ] Scene time signature (e.g. "7/8")
 - [ ] Scene follow actions
 
 ## Phase 6: polish
+- [ ] Refactor: the main chunk is close to Lua's 200-local limit; group state and helpers into module tables
 - [ ] Resizable columns and rows, zoom
 - [ ] Column groups
 - [ ] Copying clips between projects (clipboard in ExtState)

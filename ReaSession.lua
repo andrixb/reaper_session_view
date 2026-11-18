@@ -1,5 +1,5 @@
 -- @description ReaSession - Session-view clip launcher for REAPER
--- @version 0.3.0
+-- @version 0.4.0
 -- @about
 --   A grid of clip slots (columns = REAPER tracks, rows = scenes) with
 --   tempo-synced, quantized clip launching, in the style of a "session view".
@@ -31,7 +31,7 @@ local ImGui = require 'imgui' '0.9'
 -- Constants
 ------------------------------------------------------------------------------
 local CELL_W, CELL_H, GAP = 124, 24, 2
-local HEADER_H, FOOTER_H, SCENE_W = 26, 150, 150
+local HEADER_H, FOOTER_H, SCENE_W = 26, 172, 150
 local TRI_W = 20
 
 local QUANT = {
@@ -185,6 +185,8 @@ local last_bpm
 local grid_scroll_x, grid_scroll_y = 0, 0
 local gate_mouse                     -- {c, s} while a Gate clip is held with the mouse
 local rec                            -- active recording (only one at a time)
+local footer_mode = 'mixer'          -- 'mixer' | 'clip'
+local edit_drag                      -- 'start' | 'end' while dragging a marker in the clip editor
 
 -- undo (ReaSession data only)
 local undo_stack, redo_stack = {}, {}
@@ -321,10 +323,14 @@ end
 -- Clip sources
 ------------------------------------------------------------------------------
 local function trash_source(clip)
-  if clip and clip._src then
-    src_trash[#src_trash + 1] = { src = clip._src, t = reaper.time_precise() }
-    clip._src = nil
+  if not clip then return end
+  for _, key in ipairs({ '_src', '_peak_src' }) do
+    if clip[key] then
+      src_trash[#src_trash + 1] = { src = clip[key], t = reaper.time_precise() }
+      clip[key] = nil
+    end
   end
+  clip._peaks, clip._peak_state = nil, nil
 end
 
 local function gc_sources()
@@ -337,15 +343,42 @@ local function gc_sources()
   end
 end
 
+local function source_seconds(src)
+  local len, is_qn = reaper.GetMediaSourceLength(src)
+  if is_qn then len = len * 60 / reaper.Master_GetTempo() end
+  return len or 0
+end
+
+local function clip_has_section(clip)
+  return (clip.start or 0) > 0 or (clip.length or 0) > 0 or clip.reverse
+end
+
+-- Builds a fresh PCM source for the clip: the file, or a section of it
+-- (start / length / reverse) when SWS supports it. Returns source, length, file length.
+-- The caller owns the returned source (the section owns its inner file source).
+local function make_source(clip)
+  if not clip.file or not reaper.file_exists(clip.file) then return nil end
+  local file_src = reaper.PCM_Source_CreateFromFile(clip.file)
+  if not file_src then return nil end
+  local flen = source_seconds(file_src)
+  if clip_has_section(clip) and reaper.CF_PCM_Source_SetSectionInfo then
+    local start = clamp(clip.start or 0, 0, math.max(0, flen - 0.01))
+    local len = (clip.length or 0) > 0 and math.min(clip.length, flen - start) or (flen - start)
+    local sec = reaper.PCM_Source_CreateFromType('SECTION')
+    if sec and reaper.CF_PCM_Source_SetSectionInfo(sec, file_src, start, len, clip.reverse and true or false) then
+      return sec, len, flen
+    end
+    if sec then reaper.PCM_Source_Destroy(sec) end
+  end
+  return file_src, flen, flen
+end
+
 local function ensure_source(clip)
   if clip._src then return clip._src end
   if clip._missing then return nil end
-  if not clip.file or not reaper.file_exists(clip.file) then clip._missing = true return nil end
-  local src = reaper.PCM_Source_CreateFromFile(clip.file)
+  local src, len, flen = make_source(clip)
   if not src then clip._missing = true return nil end
-  local len, is_qn = reaper.GetMediaSourceLength(src)
-  if is_qn then len = len * 60 / reaper.Master_GetTempo() end
-  clip._src, clip._len = src, len
+  clip._src, clip._len, clip._file_len = src, len, flen
   return src
 end
 
@@ -389,6 +422,7 @@ local function new_clip(file, name)
   local looks_like_loop = confident and len >= bar_secs * 0.45
   clip.loop = looks_like_loop or is_midi
   clip.warp = looks_like_loop and not is_midi
+  clip.start, clip.length, clip.reverse, clip.pitch = 0, 0, false, 0
   clip.mode = 1        -- LAUNCH_MODES index
   clip.quant = 0       -- 0 = global, else QUANT index
   clip.follow = 1      -- FOLLOW index
@@ -434,6 +468,7 @@ local function start_preview(col, clip, offset, align)
   reaper.CF_Preview_SetValue(p, 'B_PPITCH', 1)
   reaper.CF_Preview_SetValue(p, 'D_PLAYRATE', rate)
   reaper.CF_Preview_SetValue(p, 'D_VOLUME', clip.gain or 1)
+  if (clip.pitch or 0) ~= 0 then reaper.CF_Preview_SetValue(p, 'D_PITCH', clip.pitch) end
   reaper.CF_Preview_SetValue(p, 'D_FADEINLEN', 0.002)
   reaper.CF_Preview_SetValue(p, 'D_FADEOUTLEN', 0.008)
   local len = clip._len or 0
@@ -448,12 +483,64 @@ local function start_preview(col, clip, offset, align)
   return p
 end
 
+------------------------------------------------------------------------------
+-- Arrangement items (scene export + session-to-arrangement recording)
+------------------------------------------------------------------------------
+local arr_rec = false
+local last_play_pos = 0
+
+local function clip_play_seconds(clip)
+  local r = clip_rate(clip)
+  local len = clip_len(clip)
+  return r > 0 and len / r or len
+end
+
+local function create_arr_item(tr, clip, t0, t1)
+  if not tr or not reaper.ValidatePtr2(0, tr, 'MediaTrack*') or t1 <= t0 + 0.001 then return nil end
+  local src = make_source(clip) -- owned by the take from here on
+  if not src then return nil end
+  local item = reaper.AddMediaItemToTrack(tr)
+  reaper.SetMediaItemInfo_Value(item, 'D_POSITION', t0)
+  reaper.SetMediaItemInfo_Value(item, 'D_LENGTH', t1 - t0)
+  reaper.SetMediaItemInfo_Value(item, 'B_LOOPSRC', clip.loop and 1 or 0)
+  local take = reaper.AddTakeToMediaItem(item)
+  reaper.SetMediaItemTake_Source(take, src)
+  reaper.SetMediaItemTakeInfo_Value(take, 'D_PLAYRATE', clip_rate(clip))
+  reaper.SetMediaItemTakeInfo_Value(take, 'B_PPITCH', 1)
+  reaper.SetMediaItemTakeInfo_Value(take, 'D_VOL', clip.gain or 1)
+  reaper.SetMediaItemTakeInfo_Value(take, 'D_PITCH', clip.pitch or 0)
+  reaper.GetSetMediaItemTakeInfo_String(take, 'P_NAME', clip.name or '', true)
+  local c = clip.color or PALETTE[1]
+  reaper.SetMediaItemInfo_Value(item, 'I_CUSTOMCOLOR',
+    reaper.ColorToNative((c >> 24) & 0xFF, (c >> 16) & 0xFF, (c >> 8) & 0xFF) | 0x1000000)
+  return item
+end
+
+local function arr_open(col, clip, t0)
+  if arr_rec and clip then
+    col._arrseg = { clip = copy_clip(clip), t0 = t0, secs = clip_play_seconds(clip) }
+  end
+end
+
+local function arr_close(col, t1)
+  local seg = col._arrseg
+  col._arrseg = nil
+  if not seg then return end
+  t1 = t1 or (transport_playing() and now_pos() or last_play_pos)
+  if not seg.clip.loop then t1 = math.min(t1, seg.t0 + seg.secs) end
+  if create_arr_item(column_track(col), seg.clip, seg.t0, t1) then
+    reaper.UpdateArrange()
+    reaper.Undo_OnStateChange('ReaSession: record clip to arrangement')
+  end
+end
+
 local function column_has_audio(col)
   return col._play ~= nil or (col._previews ~= nil and next(col._previews) ~= nil)
 end
 
 -- Stop everything sounding in the column (except a launch that is armed and waiting).
 local function stop_play(col)
+  arr_close(col)
   local armed = col._pending and col._pending.preview
   if col._previews then
     for p in pairs(col._previews) do
@@ -628,6 +715,10 @@ local function schedule_follow(col, s, clip, t_start)
 end
 
 local function launch_scene(s)
+  -- a scene named e.g. "Chorus 128 BPM" sets the project tempo
+  local name = state.scenes[s] and state.scenes[s].name or ''
+  local bpm = tonumber(name:match('(%d+%.?%d*)%s*[Bb][Pp][Mm]') or '')
+  if bpm and bpm >= 20 and bpm <= 400 then reaper.SetCurrentBPM(0, bpm, true) end
   local lt = launch_time()
   for ci, col in ipairs(state.columns) do
     if slot_clip(col, s) then launch_clip(ci, s, lt) else stop_column(ci, lt) end
@@ -661,6 +752,7 @@ local function tick_engine()
   was_playing = playing
 
   local now = now_pos()
+  if playing then last_play_pos = now end
   local bpm = reaper.Master_GetTempo()
   local bpm_changed = last_bpm and bpm ~= last_bpm
   last_bpm = bpm
@@ -677,6 +769,7 @@ local function tick_engine()
         end
       elseif not (clip and clip.loop) then
         -- a one-shot that reached its end
+        arr_close(col)
         if col._previews then col._previews[col._play.preview] = nil end
         col._play = nil
       else
@@ -706,16 +799,19 @@ local function tick_engine()
           end
           if now >= pend.t then
             local p = pend.preview -- armed bar-aligned preview (kept even if its position can't be read)
+            arr_close(col, pend.t)
             stop_play(col)
             if not p then p = start_preview(col, clip, now - pend.t, false) end
             col._pending = nil
             if p then
               col._play = { slot = pend.slot, preview = p, pos = 0, t0 = pend.t }
+              arr_open(col, clip, pend.t)
               schedule_follow(col, pend.slot, clip, pend.t)
             end
           end
         end
       elseif now >= pend.t then
+        arr_close(col, pend.t)
         stop_play(col)
         col._pending = nil
       end
@@ -881,7 +977,8 @@ local function restore_snapshot(str)
       ncol._previews, ocol._previews = ocol._previews, nil
       for s, nclip in pairs(ncol.slots) do
         local oclip = ocol.slots[s]
-        if oclip and oclip.file == nclip.file then
+        if oclip and oclip.file == nclip.file and (oclip.start or 0) == (nclip.start or 0)
+            and (oclip.length or 0) == (nclip.length or 0) and (oclip.reverse or false) == (nclip.reverse or false) then
           nclip._src, nclip._len, nclip._missing = oclip._src, oclip._len, oclip._missing
           oclip._src = nil -- ownership moves to the restored clip
         end
@@ -889,7 +986,10 @@ local function restore_snapshot(str)
       local p = ocol._play
       if p then
         local nclip, oclip = ncol.slots[p.slot], ocol.slots[p.slot]
-        if nclip and oclip and nclip.file == oclip.file then ncol._play = p ocol._play = nil end
+        if nclip and oclip and nclip.file == oclip.file then
+          ncol._play, ocol._play = p, nil
+          ncol._arrseg, ocol._arrseg = ocol._arrseg, nil
+        end
       end
       local pend = ocol._pending
       if pend and (pend.action == 'stop' or ncol.slots[pend.slot]) then
@@ -1310,6 +1410,7 @@ local function finish_record()
     local p = start_preview(col, clip, now_pos() - t2, false)
     if p then
       col._play = { slot = s, preview = p, pos = 0, t0 = t2 }
+      arr_open(col, clip, t2)
       schedule_follow(col, s, clip, t2)
     end
   end
@@ -1349,12 +1450,137 @@ local function update_live_preview(col, s, clip)
     reaper.CF_Preview_SetValue(p, 'D_VOLUME', clip.gain or 1)
     reaper.CF_Preview_SetValue(p, 'B_LOOP', clip.loop and 1 or 0)
     reaper.CF_Preview_SetValue(p, 'D_PLAYRATE', clip_rate(clip))
+    reaper.CF_Preview_SetValue(p, 'D_PITCH', clip.pitch or 0)
   end
 end
 
 ------------------------------------------------------------------------------
 -- UI
 ------------------------------------------------------------------------------
+------------------------------------------------------------------------------
+-- Clip editing support
+------------------------------------------------------------------------------
+-- Rebuild a clip's source after its section (start/length/reverse) changed.
+-- A playing clip is restarted in phase on the new source.
+local function rebuild_clip_source(col, s, clip)
+  local old = clip._src
+  clip._src, clip._len, clip._missing = nil, nil, nil
+  ensure_source(clip)
+  if col and clip._src then
+    local pend = col._pending
+    if pend and pend.slot == s and pend.preview then
+      stop_preview(pend.preview)
+      if col._previews then col._previews[pend.preview] = nil end
+      pend.preview = nil
+    end
+    if col._play and col._play.slot == s then
+      local t0 = col._play.t0
+      local seg = col._arrseg
+      col._arrseg = nil -- keep the arrangement segment running across the restart
+      stop_play(col)
+      col._arrseg = seg
+      local offset = (transport_playing() and t0) and (now_pos() - t0) or 0
+      local p = start_preview(col, clip, offset, false)
+      if p then col._play = { slot = s, preview = p, pos = 0, t0 = t0 or now_pos() } end
+    end
+  end
+  if old then src_trash[#src_trash + 1] = { src = old, t = reaper.time_precise() } end
+end
+
+local PEAK_RES = 1024
+
+-- Waveform peaks for the whole file (built incrementally, cached on the clip).
+local function clip_peaks(clip)
+  if clip._peaks then return clip._peaks end
+  if not clip._peak_src then
+    if not clip.file or not reaper.file_exists(clip.file) then return nil end
+    clip._peak_src = reaper.PCM_Source_CreateFromFile(clip.file)
+    if not clip._peak_src then return nil end
+    clip._peak_state = (reaper.PCM_Source_BuildPeaks(clip._peak_src, 0) ~= 0) and 'building' or 'ready'
+  end
+  local ps = clip._peak_src
+  if clip._peak_state == 'building' then
+    if reaper.PCM_Source_BuildPeaks(ps, 1) ~= 0 then return nil end
+    reaper.PCM_Source_BuildPeaks(ps, 2)
+    clip._peak_state = 'ready'
+  end
+  local flen = source_seconds(ps)
+  if flen <= 0 then return nil end
+  local nch = math.max(1, math.min(2, reaper.GetMediaSourceNumChannels(ps)))
+  local n = PEAK_RES
+  local buf = reaper.new_array(n * nch * 2)
+  local rv = reaper.PCM_Source_GetPeaks(ps, n / flen, 0, nch, n, 0, buf)
+  local cnt = math.floor(rv or 0) & 0xFFFFF
+  local t = buf.table()
+  local mx, mn = {}, {}
+  for i = 0, cnt - 1 do
+    local hi, lo = 0, 0
+    for ch = 1, nch do
+      local a = t[i * nch + ch] or 0
+      local b = t[n * nch + i * nch + ch] or 0
+      if a > hi then hi = a end
+      if b < lo then lo = b end
+    end
+    mx[i + 1], mn[i + 1] = hi, lo
+  end
+  clip._peaks = { n = cnt, max = mx, min = mn, flen = flen }
+  return clip._peaks
+end
+
+------------------------------------------------------------------------------
+-- Scenes -> arrangement
+------------------------------------------------------------------------------
+local function scene_length_qn(s)
+  local qpb, bpm = qn_per_bar(), reaper.Master_GetTempo()
+  local bars = 0
+  for _, col in ipairs(state.columns) do
+    local clip = col.slots[s]
+    if clip and ensure_source(clip) then
+      bars = math.max(bars, math.ceil(clip_play_seconds(clip) * bpm / 60 / qpb - 0.02))
+    end
+  end
+  return bars * qpb
+end
+
+local function export_scene(s, t)
+  local qn = scene_length_qn(s)
+  if qn <= 0 then return t end
+  local t_end = reaper.TimeMap2_QNToTime(0, reaper.TimeMap2_timeToQN(0, t) + qn)
+  for _, col in ipairs(state.columns) do
+    local clip = col.slots[s]
+    if clip then
+      local e = clip.loop and t_end or math.min(t_end, t + clip_play_seconds(clip))
+      create_arr_item(column_track(col), clip, t, e)
+    end
+  end
+  return t_end
+end
+
+-- Lay the given scenes out one after another, starting at the bar of the edit cursor.
+local function export_scenes(list)
+  local _, m = reaper.TimeMap2_timeToBeats(0, reaper.GetCursorPosition())
+  local t = reaper.TimeMap2_beatsToTime(0, 0, math.floor(m or 0))
+  reaper.Undo_BeginBlock()
+  reaper.PreventUIRefresh(1)
+  for _, s in ipairs(list) do t = export_scene(s, t) end
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock('ReaSession: export scenes to arrangement', -1)
+end
+
+local function export_all_scenes()
+  local list = {}
+  for s = 1, #state.scenes do list[#list + 1] = s end
+  export_scenes(list)
+end
+
+local function set_arr_rec(on)
+  if not on then
+    for _, col in ipairs(state.columns) do arr_close(col) end
+  end
+  arr_rec = on
+end
+
 local ctx = ImGui.CreateContext(SCRIPT_NAME)
 
 local THEME = {
@@ -1664,6 +1890,7 @@ local function clip_menu(ci, s, clip)
   local col = state.columns[ci]
   if ImGui.MenuItem(ctx, 'Launch', 'Enter') then launch_clip(ci, s) end
   if ImGui.MenuItem(ctx, 'Stop column') then stop_column(ci) end
+  if ImGui.MenuItem(ctx, 'Edit clip (start, end, transpose)...') then footer_mode = 'clip' end
   ImGui.Separator(ctx)
   ImGui.SetNextItemWidth(ctx, 180)
   local rv, nn = ImGui.InputText(ctx, 'Name', clip.name)
@@ -1975,6 +2202,8 @@ local function draw_scenes()
       if ImGui.MenuItem(ctx, 'Insert scene above') then insert_scene(s) end
       if ImGui.MenuItem(ctx, 'Insert scene below') then insert_scene(s + 1) end
       if ImGui.MenuItem(ctx, 'Duplicate scene') then duplicate_scene(s) end
+      if ImGui.MenuItem(ctx, 'Export scene to arrangement') then export_scenes({ s }) end
+      ImGui.TextDisabled(ctx, 'Tip: a name with "128 BPM" sets the tempo on launch')
       if ImGui.MenuItem(ctx, 'Delete scene', nil, false, #state.scenes > 1) then delete_scene(s) end
       ImGui.EndPopup(ctx)
       if not state.scenes[s] then break end
@@ -2052,6 +2281,162 @@ local function draw_footer()
   ImGui.Dummy(ctx, 1, 1)
 end
 
+-- clip editor -------------------------------------------------------------------
+local function draw_clip_editor(w, h)
+  local col = sel.kind == 'cell' and state.columns[sel.c]
+  local s = sel.s
+  local clip = col and col.slots[s]
+  if not clip then
+    ImGui.SetCursorPos(ctx, 12, 12)
+    ImGui.TextDisabled(ctx, 'Select a clip to edit it.')
+    return
+  end
+  ensure_source(clip)
+  local flen = clip._file_len or clip._len or 0
+  local st = clip.start or 0
+  local cur_len = (clip.length or 0) > 0 and clip.length or math.max(0, flen - st)
+  local changed_section = false
+
+  -- properties ------------------------------------------------------------
+  ImGui.SetCursorPos(ctx, 10, 6)
+  ImGui.BeginGroup(ctx)
+  ImGui.TextColored(ctx, clip.color or C.text, clip.name)
+  ImGui.PushItemWidth(ctx, 110)
+  local rv, v = ImGui.DragDouble(ctx, 'Start (s)', st, 0.005, 0, math.max(0, flen - 0.01), '%.3f')
+  if rv then
+    local e = st + cur_len
+    clip.start = clamp(v, 0, e - 0.01)
+    clip.length = e - clip.start
+    mark_dirty()
+  end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then changed_section = true end
+  rv, v = ImGui.DragDouble(ctx, 'Length (s)', cur_len, 0.005, 0.01, math.max(0.01, flen - st), '%.3f')
+  if rv then clip.length = clamp(v, 0.01, math.max(0.01, flen - st)) mark_dirty() end
+  if ImGui.IsItemDeactivatedAfterEdit(ctx) then changed_section = true end
+  rv, v = ImGui.DragDouble(ctx, 'Transpose', clip.pitch or 0, 0.05, -24, 24, '%.2f st')
+  if rv then clip.pitch = v mark_dirty() update_live_preview(col, s, clip) end
+  if ImGui.IsItemHovered(ctx) and ImGui.IsMouseDoubleClicked(ctx, 0) then
+    clip.pitch = 0 mark_dirty() update_live_preview(col, s, clip)
+  end
+  ImGui.PopItemWidth(ctx)
+  local rr, rev = ImGui.Checkbox(ctx, 'Reverse', clip.reverse or false)
+  if rr then clip.reverse = rev mark_dirty() changed_section = true end
+  ImGui.SameLine(ctx)
+  local rl, lp = ImGui.Checkbox(ctx, 'Loop', clip.loop or false)
+  if rl then clip.loop = lp mark_dirty() update_live_preview(col, s, clip) end
+  ImGui.SameLine(ctx)
+  local rw, wp = ImGui.Checkbox(ctx, 'Warp', clip.warp or false)
+  if rw then clip.warp = wp mark_dirty() update_live_preview(col, s, clip) end
+
+  local bpm = clip.bpm or reaper.Master_GetTempo()
+  local beats = cur_len * bpm / 60
+  ImGui.TextDisabled(ctx, string.format('%.2f beats (%.2f bars) @ %.2f BPM', beats, beats / qn_per_bar(), bpm))
+  if ImGui.SmallButton(ctx, 'Fit tempo') then
+    -- choose the clip tempo so the section is a whole number of bars
+    local bars = math.max(1, math.floor(beats / qn_per_bar() + 0.5))
+    clip.bpm = bars * qn_per_bar() * 60 / cur_len
+    mark_dirty() update_live_preview(col, s, clip)
+  end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Set the clip tempo so the section is a whole number of bars') end
+  ImGui.SameLine(ctx)
+  if ImGui.SmallButton(ctx, 'Snap to bars') then
+    local bar_secs = qn_per_bar() * 60 / bpm
+    local bars = math.max(1, math.floor(cur_len / bar_secs + 0.5))
+    clip.length = math.min(math.max(0.01, flen - st), bars * bar_secs)
+    mark_dirty() changed_section = true
+  end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Round the section length to whole bars at the clip tempo') end
+  ImGui.SameLine(ctx)
+  if ImGui.SmallButton(ctx, 'Reset') then
+    clip.start, clip.length, clip.reverse = 0, 0, false
+    mark_dirty() changed_section = true
+  end
+  ImGui.EndGroup(ctx)
+
+  -- waveform ----------------------------------------------------------------
+  local wx0 = 300
+  local ww, wh = math.max(60, w - wx0 - 10), math.max(30, h - 14)
+  ImGui.SetCursorPos(ctx, wx0, 6)
+  ImGui.InvisibleButton(ctx, '##wave', ww, wh)
+  local x1, y1 = ImGui.GetItemRectMin(ctx)
+  local x2, y2 = ImGui.GetItemRectMax(ctx)
+  local dl = ImGui.GetWindowDrawList(ctx)
+  ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, 0x161616FF, 3)
+
+  local peaks = clip_peaks(clip)
+  local mid, half = (y1 + y2) / 2, (y2 - y1) / 2 - 3
+  if peaks and peaks.n > 0 then
+    local wcol = clip.color or C.text
+    for px = 0, math.floor(ww) - 1 do
+      local i = math.floor(px / ww * peaks.n) + 1
+      local hi, lo = peaks.max[i] or 0, peaks.min[i] or 0
+      ImGui.DrawList_AddLine(dl, x1 + px, mid - hi * half, x1 + px, mid - lo * half + 1, wcol)
+    end
+  else
+    ImGui.DrawList_AddText(dl, x1 + 8, y1 + 8, C.text_dim, clip._missing and 'File missing' or 'Building peaks...')
+  end
+
+  if flen > 0 then
+    local function tx(t) return x1 + clamp(t / flen, 0, 1) * ww end
+    local sx, ex = tx(st), tx(st + cur_len)
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, sx, y2, 0x000000B0)
+    ImGui.DrawList_AddRectFilled(dl, ex, y1, x2, y2, 0x000000B0)
+    -- beat grid inside the section
+    if bpm > 0 then
+      local beat = 60 / bpm
+      local k = 0
+      while beat > 0 and k < 512 do
+        local t = st + k * beat
+        if t > st + cur_len then break end
+        local bar_line = (k % math.floor(qn_per_bar() + 0.5)) == 0
+        ImGui.DrawList_AddLine(dl, tx(t), y1, tx(t), bar_line and y2 or y1 + 6, bar_line and 0xFFFFFF30 or 0xFFFFFF50)
+        k = k + 1
+      end
+    end
+    ImGui.DrawList_AddLine(dl, sx, y1, sx, y2, C.play, 2)
+    ImGui.DrawList_AddTriangleFilled(dl, sx, y1, sx + 8, y1, sx, y1 + 8, C.play)
+    ImGui.DrawList_AddLine(dl, ex, y1, ex, y2, C.rec, 2)
+    ImGui.DrawList_AddTriangleFilled(dl, ex, y1, ex - 8, y1, ex, y1 + 8, C.rec)
+    -- playhead
+    if col._play and col._play.slot == s and cur_len > 0 then
+      local pos = (col._play.pos or 0) % cur_len
+      local t = clip.reverse and (st + cur_len - pos) or (st + pos)
+      ImGui.DrawList_AddLine(dl, tx(t), y1, tx(t), y2, 0xFFFFFFDD, 1)
+    end
+
+    -- marker dragging (snaps to beats; hold Shift for free positioning)
+    if ImGui.IsItemActivated(ctx) then
+      local mx = ImGui.GetMousePos(ctx)
+      if math.abs(mx - sx) <= math.abs(mx - ex) then edit_drag = 'start' else edit_drag = 'end' end
+    end
+    if ImGui.IsItemActive(ctx) and edit_drag then
+      local mx = ImGui.GetMousePos(ctx)
+      local t = clamp((mx - x1) / ww, 0, 1) * flen
+      if (ImGui.GetKeyMods(ctx) & ImGui.Mod_Shift) == 0 and bpm > 0 then
+        local beat = 60 / bpm
+        t = clamp(math.floor(t / beat + 0.5) * beat, 0, flen)
+      end
+      local e = st + cur_len
+      if edit_drag == 'start' then
+        t = math.min(t, e - 0.01)
+        clip.start, clip.length = t, e - t
+      else
+        clip.length = math.max(0.01, t - st)
+      end
+      mark_dirty()
+    end
+    if ImGui.IsItemDeactivated(ctx) and edit_drag then
+      edit_drag = nil
+      changed_section = true
+    end
+    if ImGui.IsItemHovered(ctx) and not edit_drag then
+      ImGui.SetTooltip(ctx, 'Drag to move the start (green) or end (red) marker.\nSnaps to beats; hold Shift for free positioning.')
+    end
+  end
+
+  if changed_section then rebuild_clip_source(col, s, clip) end
+end
+
 -- keyboard --------------------------------------------------------------------
 local function handle_keys()
   if not ImGui.IsWindowFocused(ctx, ImGui.FocusedFlags_RootAndChildWindows) then return end
@@ -2097,8 +2482,38 @@ local function handle_keys()
 end
 
 -- main window -------------------------------------------------------------------
+local function draw_toolbar2()
+  if colored_button('Mixer', footer_mode == 'mixer', C.accent, 60) then footer_mode = 'mixer' end
+  ImGui.SameLine(ctx, 0, 2)
+  if colored_button('Clip', footer_mode == 'clip', C.accent, 60) then footer_mode = 'clip' end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Clip editor for the selected clip') end
+
+  ImGui.SameLine(ctx, 0, 14)
+  if colored_button('Arrangement Rec##arr', arr_rec and blink(2), C.rec) then
+    set_arr_rec(not arr_rec)
+  end
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, 'While on, every clip you launch is also written to the REAPER timeline')
+  end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, 'Export scenes...') then ImGui.OpenPopup(ctx, 'export') end
+  if ImGui.BeginPopup(ctx, 'export') then
+    ImGui.TextDisabled(ctx, 'Places scenes on the timeline, starting at the edit cursor bar')
+    if ImGui.MenuItem(ctx, 'All scenes, in order') then export_all_scenes() end
+    if sel.kind == 'scene' and state.scenes[sel.s] then
+      if ImGui.MenuItem(ctx, 'Selected scene only') then export_scenes({ sel.s }) end
+    end
+    ImGui.EndPopup(ctx)
+  end
+  if rec then
+    ImGui.SameLine(ctx, 0, 14)
+    ImGui.TextColored(ctx, C.rec, '● Recording clip')
+  end
+end
+
 local function draw_ui()
   draw_toolbar()
+  draw_toolbar2()
   ImGui.Spacing(ctx)
 
   local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
@@ -2135,16 +2550,23 @@ local function draw_ui()
     ImGui.EndChild(ctx)
   end
 
-  -- row 3: mixer
-  if ImGui.BeginChild(ctx, 'footer', grid_w, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
-    ImGui.SetScrollX(ctx, grid_scroll_x)
-    draw_footer()
-    ImGui.EndChild(ctx)
-  end
-  ImGui.SameLine(ctx)
-  if ImGui.BeginChild(ctx, 'footer_master', SCENE_W, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
-    draw_strip('master', reaper.GetMasterTrack(0), 4, SCENE_W - 8, stop_all_clips, 'Stop All Clips')
-    ImGui.EndChild(ctx)
+  -- row 3: mixer or clip editor
+  if footer_mode == 'clip' then
+    if ImGui.BeginChild(ctx, 'editor', avail_w, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
+      draw_clip_editor(avail_w, FOOTER_H)
+      ImGui.EndChild(ctx)
+    end
+  else
+    if ImGui.BeginChild(ctx, 'footer', grid_w, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
+      ImGui.SetScrollX(ctx, grid_scroll_x)
+      draw_footer()
+      ImGui.EndChild(ctx)
+    end
+    ImGui.SameLine(ctx)
+    if ImGui.BeginChild(ctx, 'footer_master', SCENE_W, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
+      draw_strip('master', reaper.GetMasterTrack(0), 4, SCENE_W - 8, stop_all_clips, 'Stop All Clips')
+      ImGui.EndChild(ctx)
+    end
   end
 
   ImGui.PopStyleVar(ctx, 2)

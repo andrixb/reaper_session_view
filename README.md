@@ -26,6 +26,21 @@ A session-view clip launcher for REAPER, written as a Lua ReaScript. Columns are
 - Clip options include a launch mode (Trigger, Toggle or Gate), a quantize value that overrides the global one, and a follow action (Next, Random and others) that fires after N bars.
 - Keys: Space plays and stops, the arrow keys move the selection, Enter launches, Delete removes a clip, Ctrl+C/V copy and paste, Ctrl+Z / Ctrl+Shift+Z undo and redo.
 
+### Clip editor
+
+Click **Clip** in the second toolbar row (or choose *Edit clip* in a clip's right-click menu) to swap the mixer for the clip editor. It shows the selected clip's waveform:
+- Drag the green (start) and red (end) markers. They snap to beats; hold Shift for free positioning.
+- Set start and length numerically, transpose in semitones, and toggle reverse, loop and warp.
+- *Fit tempo* sets the clip tempo so the section is a whole number of bars. *Snap to bars* rounds the section length to whole bars.
+
+Changes to a playing clip apply straight away, and the clip stays in time.
+
+### Arrangement
+
+- **Arrangement Rec:** while it's on, every clip you launch is also written to its track on the REAPER timeline, so a live performance becomes an arrangement.
+- **Export scenes:** lays all scenes, or a single scene from its right-click menu, one after another on the timeline, starting at the bar of the edit cursor. Each scene lasts as long as its longest clip.
+- **Scene tempo:** a scene whose name contains a tempo, such as "Drop 140 BPM", sets the project tempo when launched.
+
 ### Recording
 
 1. Arm a column with its **R** button. Pick the input in the column header's right-click menu (Record input), and turn on monitoring with **I** if you want to hear the input.
