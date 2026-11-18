@@ -1,5 +1,5 @@
 -- @description ReaSession - Session-view clip launcher for REAPER
--- @version 0.2.0
+-- @version 0.3.0
 -- @about
 --   A grid of clip slots (columns = REAPER tracks, rows = scenes) with
 --   tempo-synced, quantized clip launching, in the style of a "session view".
@@ -58,6 +58,20 @@ local FOLLOW = { 'None', 'Stop', 'Again', 'Next', 'Previous', 'First', 'Last', '
 local LP_COLORS = { 5, 9, 13, 13, 17, 21, 29, 33, 37, 41, 49, 53, 57, 9, 1, 3 }
 local LP_PLAYING, LP_EMPTY, LP_SCENE = 21, 0, 1
 
+local REC_LENGTHS = {
+  { label = 'Open',    bars = 0 },
+  { label = '1 Bar',   bars = 1 },
+  { label = '2 Bars',  bars = 2 },
+  { label = '4 Bars',  bars = 4 },
+  { label = '8 Bars',  bars = 8 },
+  { label = '16 Bars', bars = 16 },
+}
+
+-- REAPER command IDs
+local CMD_PLAY, CMD_RECORD = 1007, 1013
+local CMD_RECMODE_NORMAL, CMD_RECMODE_ITEM, CMD_RECMODE_TIMESEL = 40252, 40253, 40076
+local CMD_GLUE_IGNORE_TIMESEL = 40362
+
 local CTL_LAYOUTS = { 'Launchpad (Programmer mode)', 'Notes, top row first', 'Notes, bottom row first (APC mini)' }
 
 local C = {
@@ -75,6 +89,8 @@ local C = {
   stop      = 0x9A9A9AFF,
   sel       = 0xFFFFFFFF,
   missing   = 0xE04848FF,
+  rec       = 0xF03C3CFF,
+  rec_bg    = 0x6E2626FF,
   meter_lo  = 0x4FD05AFF,
   meter_mid = 0xE0D040FF,
   meter_hi  = 0xE84040FF,
@@ -168,6 +184,7 @@ local was_playing = false
 local last_bpm
 local grid_scroll_x, grid_scroll_y = 0, 0
 local gate_mouse                     -- {c, s} while a Gate clip is held with the mouse
+local rec                            -- active recording (only one at a time)
 
 -- undo (ReaSession data only)
 local undo_stack, redo_stack = {}, {}
@@ -194,6 +211,8 @@ local function normalize_state(st)
   for _, col in ipairs(st.columns) do col.slots = col.slots or {} end
   if not QUANT[st.quantize or 0] then st.quantize = 5 end
   if st.sample_sync == nil then st.sample_sync = true end
+  if not REC_LENGTHS[st.rec_len or 0] then st.rec_len = 1 end
+  if st.rec_launch == nil then st.rec_launch = true end
   st.ctl = st.ctl or {}
   local ctl = st.ctl
   if ctl.enabled == nil then ctl.enabled = false end
@@ -423,16 +442,37 @@ local function start_preview(col, clip, offset, align)
   if pos > 0 then reaper.CF_Preview_SetValue(p, 'D_POSITION', pos) end
   if align then reaper.CF_Preview_SetValue(p, 'D_MEASUREALIGN', 1) end
   reaper.CF_Preview_Play(p)
+  -- every preview started for a column is tracked, so a stop always reaches it
+  col._previews = col._previews or {}
+  col._previews[p] = true
   return p
 end
 
+local function column_has_audio(col)
+  return col._play ~= nil or (col._previews ~= nil and next(col._previews) ~= nil)
+end
+
+-- Stop everything sounding in the column (except a launch that is armed and waiting).
 local function stop_play(col)
-  if col._play then stop_preview(col._play.preview) end
+  local armed = col._pending and col._pending.preview
+  if col._previews then
+    for p in pairs(col._previews) do
+      if p ~= armed then
+        stop_preview(p)
+        col._previews[p] = nil
+      end
+    end
+  end
+  if col._play and col._play.preview ~= armed then stop_preview(col._play.preview) end
   col._play = nil
 end
 
 local function cancel_pending(col)
-  if col._pending and col._pending.preview then stop_preview(col._pending.preview) end
+  local p = col._pending and col._pending.preview
+  if p then
+    stop_preview(p)
+    if col._previews then col._previews[p] = nil end
+  end
   col._pending = nil
 end
 
@@ -507,9 +547,9 @@ local function stop_column(ci, lt)
   local col = state.columns[ci]
   if not col then return end
   cancel_pending(col)
-  if not col._play then return end
+  if not column_has_audio(col) then return end
   if not transport_playing() then stop_play(col) return end
-  lt = lt or launch_time(clip_quant(slot_clip(col, col._play.slot)))
+  lt = lt or launch_time(clip_quant(col._play and slot_clip(col, col._play.slot)))
   col._pending = { action = 'stop', t = lt.t, created = lt.created }
 end
 
@@ -605,6 +645,7 @@ local function check_project_switch()
   local proj, fn = reaper.EnumProjects(-1)
   if proj ~= cur_proj or fn ~= cur_proj_fn then
     if state then stop_all_now() end
+    rec = nil
     cur_proj, cur_proj_fn = proj, fn
     load_state()
   end
@@ -628,14 +669,20 @@ local function tick_engine()
     -- playing clip still alive?
     if col._play then
       local pos = preview_alive_pos(col._play.preview)
-      if not pos then
-        col._play = nil
-      else
+      local clip = slot_clip(col, col._play.slot)
+      if pos then
         col._play.pos = pos
-        local clip = slot_clip(col, col._play.slot)
         if bpm_changed and clip and clip.warp then
           reaper.CF_Preview_SetValue(col._play.preview, 'D_PLAYRATE', clip_rate(clip))
         end
+      elseif not (clip and clip.loop) then
+        -- a one-shot that reached its end
+        if col._previews then col._previews[col._play.preview] = nil end
+        col._play = nil
+      else
+        -- position unavailable: estimate it from the project clock, keep the clip "playing"
+        local len = clip._len or 0
+        if len > 0 and col._play.t0 then col._play.pos = math.max(0, now - col._play.t0) * clip_rate(clip) % len end
       end
     end
 
@@ -658,8 +705,7 @@ local function tick_engine()
             pend.align = pend.preview ~= nil
           end
           if now >= pend.t then
-            local p = pend.preview
-            if p and not preview_alive_pos(p) then p = nil end
+            local p = pend.preview -- armed bar-aligned preview (kept even if its position can't be read)
             stop_play(col)
             if not p then p = start_preview(col, clip, now - pend.t, false) end
             col._pending = nil
@@ -832,6 +878,7 @@ local function restore_snapshot(str)
     local ocol = state.columns[ci]
     if ocol and ocol.guid == ncol.guid then
       ncol._track = ocol._track
+      ncol._previews, ocol._previews = ocol._previews, nil
       for s, nclip in pairs(ncol.slots) do
         local oclip = ocol.slots[s]
         if oclip and oclip.file == nclip.file then
@@ -848,6 +895,7 @@ local function restore_snapshot(str)
       if pend and (pend.action == 'stop' or ncol.slots[pend.slot]) then
         ncol._pending = pend ocol._pending = nil
       end
+      if not ncol._play then stop_play(ncol) end
     end
   end
   -- Stop whatever could not be carried over. Sources of old clips are left alive on purpose:
@@ -1061,6 +1109,240 @@ local function ctl_clear_leds()
   ctl_leds = {}
 end
 
+------------------------------------------------------------------------------
+-- Recording into slots
+--   Uses REAPER's time-selection auto-punch on the column's track only, then
+--   trims + glues the recorded item to a file, loads it into the slot and
+--   removes the item from the arrangement.
+------------------------------------------------------------------------------
+local function is_recording() return (reaper.GetPlayState() & 4) == 4 end
+
+local function item_guid(it)
+  local _, g = reaper.GetSetMediaItemInfo_String(it, 'GUID', '', false)
+  return g
+end
+
+local function track_item_guids(tr)
+  local set = {}
+  for i = 0, reaper.CountTrackMediaItems(tr) - 1 do set[item_guid(reaper.GetTrackMediaItem(tr, i))] = true end
+  return set
+end
+
+local function new_track_items(tr, before)
+  local list = {}
+  if not reaper.ValidatePtr2(0, tr, 'MediaTrack*') then return list end
+  for i = 0, reaper.CountTrackMediaItems(tr) - 1 do
+    local it = reaper.GetTrackMediaItem(tr, i)
+    if not before[item_guid(it)] then list[#list + 1] = it end
+  end
+  return list
+end
+
+local function current_rec_mode()
+  for _, cmd in ipairs({ CMD_RECMODE_NORMAL, CMD_RECMODE_ITEM, CMD_RECMODE_TIMESEL }) do
+    if reaper.GetToggleCommandState(cmd) == 1 then return cmd end
+  end
+  return CMD_RECMODE_NORMAL
+end
+
+local function track_armed(tr) return tr and reaper.GetMediaTrackInfo_Value(tr, 'I_RECARM') > 0 end
+
+local function restore_rec_settings(r)
+  local sv = r.saved
+  reaper.GetSet_LoopTimeRange2(0, true, false, sv.ts1, sv.ts2, false)
+  reaper.Main_OnCommand(sv.mode, 0)
+  reaper.GetSetRepeat(sv.repeat_on)
+  for _, o in ipairs(sv.arms) do
+    if reaper.ValidatePtr2(0, o, 'MediaTrack*') then reaper.SetMediaTrackInfo_Value(o, 'I_RECARM', 1) end
+  end
+  if reaper.ValidatePtr2(0, r.track, 'MediaTrack*') then
+    reaper.SetMediaTrackInfo_Value(r.track, 'I_RECARM', sv.own_arm)
+  end
+end
+
+local function start_record(ci, s)
+  if rec then return end
+  local col = state.columns[ci]
+  local tr = col and column_track(col)
+  if not tr then reaper.MB('This column has no REAPER track.', SCRIPT_NAME, 0) return end
+  if col.slots[s] then return end
+  if is_recording() then reaper.MB('REAPER is already recording.', SCRIPT_NAME, 0) return end
+
+  local saved = { mode = current_rec_mode(), arms = {}, repeat_on = reaper.GetSetRepeat(-1),
+                  own_arm = reaper.GetMediaTrackInfo_Value(tr, 'I_RECARM') }
+  saved.ts1, saved.ts2 = reaper.GetSet_LoopTimeRange2(0, false, false, 0, 0, false)
+
+  local playing = transport_playing()
+  local t, preroll_start
+  if playing then
+    t = next_quant_time(now_pos(), state.quantize)
+  else
+    -- one bar of pre-roll from the start of the current bar
+    local _, m = reaper.TimeMap2_timeToBeats(0, reaper.GetCursorPosition())
+    m = math.floor(m or 0)
+    preroll_start = reaper.TimeMap2_beatsToTime(0, 0, m)
+    t = reaper.TimeMap2_beatsToTime(0, 0, m + 1)
+  end
+  local bars = REC_LENGTHS[state.rec_len].bars
+  local t_end
+  if bars > 0 then
+    t_end = reaper.TimeMap2_QNToTime(0, reaper.TimeMap2_timeToQN(0, t) + bars * qn_per_bar())
+  end
+
+  -- record only this track
+  for i = 0, reaper.CountTracks(0) - 1 do
+    local o = reaper.GetTrack(0, i)
+    if o ~= tr and reaper.GetMediaTrackInfo_Value(o, 'I_RECARM') > 0 then
+      saved.arms[#saved.arms + 1] = o
+      reaper.SetMediaTrackInfo_Value(o, 'I_RECARM', 0)
+    end
+  end
+  reaper.SetMediaTrackInfo_Value(tr, 'I_RECARM', 1)
+  reaper.GetSetRepeat(0) -- the punch range must not loop playback
+  reaper.GetSet_LoopTimeRange2(0, true, false, t, t_end or (t + 3600), false)
+  reaper.Main_OnCommand(CMD_RECMODE_TIMESEL, 0)
+
+  -- the column's current clip stops when recording starts
+  if col._play then
+    cancel_pending(col)
+    col._pending = { action = 'stop', t = t, created = playing and now_pos() or t }
+  end
+
+  rec = { col = col, s = s, track = tr, t = t, t_end = t_end, saved = saved, phase = 'recording',
+          before = track_item_guids(tr), bpm = reaper.Master_GetTempo(), started = reaper.time_precise() }
+
+  if not playing then reaper.SetEditCurPos(preroll_start, false, false) end
+  reaper.Main_OnCommand(CMD_RECORD, 0)
+  was_playing = true
+end
+
+local function cancel_record()
+  if not rec then return end
+  if is_recording() then reaper.Main_OnCommand(CMD_PLAY, 0) end
+  rec.phase = 'cancel'
+  rec.deadline = reaper.time_precise() + 3
+end
+
+-- Click on the recording slot: end at the next quantize point (or cancel if not started yet).
+local function rec_slot_click()
+  if not rec or rec.phase ~= 'recording' then return end
+  local now = now_pos()
+  if now < rec.t then cancel_record() return end
+  local t = next_quant_time(now, state.quantize)
+  if t <= rec.t + 0.05 then
+    t = reaper.TimeMap2_QNToTime(0, reaper.TimeMap2_timeToQN(0, rec.t) + qn_per_bar())
+  end
+  if not rec.t_end or t < rec.t_end then rec.t_end = t end
+end
+
+local function finish_record()
+  local r = rec
+  rec = nil
+  local tr = r.track
+  local t1, t2 = r.t, r.t_end
+  local clip
+  reaper.Undo_BeginBlock()
+  reaper.PreventUIRefresh(1)
+
+  if r.phase ~= 'cancel' and t2 and t2 > t1 + 0.05 then
+    local best, best_ov
+    for _, it in ipairs(new_track_items(tr, r.before)) do
+      local p = reaper.GetMediaItemInfo_Value(it, 'D_POSITION')
+      local l = reaper.GetMediaItemInfo_Value(it, 'D_LENGTH')
+      local ov = math.min(p + l, t2) - math.max(p, t1)
+      if ov > 0 and (not best_ov or ov > best_ov) then best, best_ov = it, ov end
+    end
+    local take = best and reaper.GetActiveTake(best)
+    if take and not reaper.TakeIsMIDI(take) then
+      -- trim the item to exactly [t1, t2]
+      local p = reaper.GetMediaItemInfo_Value(best, 'D_POSITION')
+      if p < t1 then
+        local d = t1 - p
+        reaper.SetMediaItemTakeInfo_Value(take, 'D_STARTOFFS', reaper.GetMediaItemTakeInfo_Value(take, 'D_STARTOFFS') + d)
+        reaper.SetMediaItemInfo_Value(best, 'D_POSITION', t1)
+        reaper.SetMediaItemInfo_Value(best, 'D_LENGTH', reaper.GetMediaItemInfo_Value(best, 'D_LENGTH') - d)
+      end
+      p = reaper.GetMediaItemInfo_Value(best, 'D_POSITION')
+      if p + reaper.GetMediaItemInfo_Value(best, 'D_LENGTH') > t2 then
+        reaper.SetMediaItemInfo_Value(best, 'D_LENGTH', t2 - p)
+      end
+      reaper.SetMediaItemInfo_Value(best, 'D_FADEINLEN', 0)
+      reaper.SetMediaItemInfo_Value(best, 'D_FADEOUTLEN', 0)
+      reaper.SetMediaItemInfo_Value(best, 'D_FADEINLEN_AUTO', 0)
+      reaper.SetMediaItemInfo_Value(best, 'D_FADEOUTLEN_AUTO', 0)
+      -- glue so the file matches the clip exactly
+      reaper.SelectAllMediaItems(0, false)
+      reaper.SetMediaItemSelected(best, true)
+      reaper.Main_OnCommand(CMD_GLUE_IGNORE_TIMESEL, 0)
+      local glued = reaper.GetSelectedMediaItem(0, 0) or best
+      local gtake = reaper.GetActiveTake(glued)
+      local fn = gtake and reaper.GetMediaSourceFileName(reaper.GetMediaItemTake_Source(gtake), '')
+      if fn and fn ~= '' then
+        clip = new_clip(fn, 'Rec ' .. os.date('%H:%M:%S'))
+        clip.bpm = r.bpm
+        clip.loop, clip.warp = true, true
+        clip.follow_bars = math.max(1, math.floor((reaper.TimeMap2_timeToQN(0, t2) - reaper.TimeMap2_timeToQN(0, t1)) / qn_per_bar() + 0.5))
+      end
+    end
+  end
+
+  -- keep only the file: remove every item recorded on the track during this pass
+  for _, it in ipairs(new_track_items(tr, r.before)) do reaper.DeleteTrackMediaItem(tr, it) end
+  restore_rec_settings(r)
+  reaper.PreventUIRefresh(-1)
+  reaper.UpdateArrange()
+  reaper.Undo_EndBlock('ReaSession: record clip', -1)
+
+  if not clip then return end
+  local ci
+  for i, c in ipairs(state.columns) do if c == r.col then ci = i break end end
+  if not ci then return end
+  local s = r.s
+  while r.col.slots[s] do s = s + 1 end -- slot got filled meanwhile: use the next free one
+  ensure_scenes(s)
+  set_clip(ci, s, clip)
+
+  -- continue seamlessly: the new clip starts playing where the recording ended
+  if state.rec_launch and transport_playing() then
+    local col = r.col
+    cancel_pending(col)
+    stop_play(col)
+    local p = start_preview(col, clip, now_pos() - t2, false)
+    if p then
+      col._play = { slot = s, preview = p, pos = 0, t0 = t2 }
+      schedule_follow(col, s, clip, t2)
+    end
+  end
+end
+
+local function tick_rec()
+  if not rec then return end
+  local now = now_pos()
+  local wall = reaper.time_precise()
+  if rec.phase == 'recording' then
+    if is_recording() then
+      rec.last_pos = now
+      if rec.t_end and now >= rec.t_end + 0.03 then
+        reaper.Main_OnCommand(CMD_PLAY, 0) -- leave record mode, keep playing
+        rec.phase, rec.deadline = 'collect', wall + 3
+      end
+    elseif wall - rec.started > 1.0 then
+      -- recording was ended from REAPER (stop/play pressed)
+      local last = rec.last_pos or rec.t
+      rec.t_end = rec.t_end and math.min(rec.t_end, last) or last
+      rec.phase, rec.deadline = 'collect', wall + 3
+    end
+  end
+  if rec.phase == 'collect' or rec.phase == 'cancel' then
+    if not is_recording() then
+      finish_record()
+    elseif wall > rec.deadline then
+      restore_rec_settings(rec)
+      rec = nil
+    end
+  end
+end
+
 local function update_live_preview(col, s, clip)
   if col._play and col._play.slot == s then
     local p = col._play.preview
@@ -1179,6 +1461,20 @@ local function draw_toolbar()
   end
 
   ImGui.SameLine(ctx, 0, 14)
+  ImGui.Text(ctx, 'Rec')
+  ImGui.SameLine(ctx)
+  ImGui.SetNextItemWidth(ctx, 80)
+  if ImGui.BeginCombo(ctx, '##reclen', REC_LENGTHS[state.rec_len].label) then
+    for i, r in ipairs(REC_LENGTHS) do
+      if ImGui.Selectable(ctx, r.label, i == state.rec_len) then state.rec_len = i mark_dirty() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, 'Recording length. "Open" records until you click the slot again.')
+  end
+
+  ImGui.SameLine(ctx, 0, 14)
   if ImGui.Button(ctx, '+ Track') then add_column_new_track() end
   if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Add a column with a new REAPER track') end
   ImGui.SameLine(ctx)
@@ -1284,6 +1580,8 @@ local function draw_toolbar()
     if r1 then state.stop_with_transport = v1 mark_dirty() end
     local r2, v2 = ImGui.Checkbox(ctx, 'Sample-accurate bar sync (SWS)', state.sample_sync)
     if r2 then state.sample_sync = v2 mark_dirty() end
+    local r3, v3 = ImGui.Checkbox(ctx, 'Play clip right after recording', state.rec_launch)
+    if r3 then state.rec_launch = v3 mark_dirty() end
     ImGui.Separator(ctx)
     ImGui.TextDisabled(ctx, 'Keys: Space play/stop, Enter launch,')
     ImGui.TextDisabled(ctx, 'arrows select, Del delete, Ctrl+C/V copy/paste')
@@ -1320,6 +1618,24 @@ local function draw_headers()
         local rv, nn = ImGui.InputText(ctx, 'Name', name)
         if rv then reaper.GetSetMediaTrackInfo_String(tr, 'P_NAME', nn, true) end
         if ImGui.MenuItem(ctx, 'Show FX chain') then reaper.TrackFX_Show(tr, 0, 1) end
+        if ImGui.BeginMenu(ctx, 'Record input') then
+          local cur = math.floor(reaper.GetMediaTrackInfo_Value(tr, 'I_RECINPUT'))
+          local n = reaper.GetNumAudioInputs()
+          for i = 0, n - 1 do
+            local nm = reaper.GetInputChannelName(i)
+            if ImGui.MenuItem(ctx, 'Mono: ' .. nm .. '##mi' .. i, nil, cur == i) then
+              reaper.SetMediaTrackInfo_Value(tr, 'I_RECINPUT', i)
+            end
+          end
+          ImGui.Separator(ctx)
+          for i = 0, n - 2, 2 do
+            local nm = reaper.GetInputChannelName(i) .. ' / ' .. reaper.GetInputChannelName(i + 1)
+            if ImGui.MenuItem(ctx, 'Stereo: ' .. nm .. '##si' .. i, nil, cur == 1024 + i) then
+              reaper.SetMediaTrackInfo_Value(tr, 'I_RECINPUT', 1024 + i)
+            end
+          end
+          ImGui.EndMenu(ctx)
+        end
       end
       if ImGui.MenuItem(ctx, 'Map to selected track') then
         local st = reaper.GetSelectedTrack(0, 0)
@@ -1429,6 +1745,17 @@ local function clip_menu(ci, s, clip)
 end
 
 local function empty_menu(ci, s)
+  local col = state.columns[ci]
+  if rec and rec.col == col and rec.s == s then
+    if ImGui.MenuItem(ctx, 'End recording at next quantize') then rec_slot_click() end
+    if ImGui.MenuItem(ctx, 'Cancel recording') then cancel_record() end
+    return
+  end
+  if ImGui.MenuItem(ctx, 'Record into this slot (' .. REC_LENGTHS[state.rec_len].label .. ')', nil, false,
+      rec == nil and column_track(col) ~= nil) then
+    start_record(ci, s)
+  end
+  ImGui.Separator(ctx)
   if ImGui.MenuItem(ctx, 'Load file...') then browse_file_into(ci, s) end
   if ImGui.MenuItem(ctx, 'Import selected item') then import_selected_item(ci, s) end
   if ImGui.MenuItem(ctx, 'Paste', 'Ctrl+V', false, clipboard ~= nil) then set_clip(ci, s, copy_clip(clipboard)) end
@@ -1453,6 +1780,8 @@ local function draw_cell(dl, ci, s, col)
   local queued_launch = pend and pend.action == 'launch' and pend.slot == s and not pend.follow
   local queued_stop = pend and pend.action == 'stop' and is_playing and not pend.follow
   local follow_next = pend and pend.follow and pend.action == 'launch' and pend.slot == s and not is_playing
+  local is_rec = rec and rec.col == col and rec.s == s and not clip
+  local armed = not clip and track_armed(column_track(col))
 
   if clip then
     local base = clip.color or PALETTE[1]
@@ -1496,10 +1825,27 @@ local function draw_cell(dl, ci, s, col)
         ImGui.DrawList_AddRectFilled(dl, x1 + TRI_W, y2 - 3, x1 + TRI_W + (x2 - x1 - TRI_W) * frac, y2, 0xFFFFFFCC)
       end
     end
+  elseif is_rec then
+    local now = now_pos()
+    local started = rec.phase == 'recording' and now >= rec.t
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, C.rec_bg, 2)
+    if started or blink(6) then ImGui.DrawList_AddCircleFilled(dl, x1 + 11, y1 + CELL_H / 2, 5, C.rec) end
+    local label = rec.phase ~= 'recording' and 'Saving...' or (started and 'Recording' or 'Rec queued')
+    if started and not rec.t_end then label = 'Recording (click to end)' end
+    ImGui.DrawList_PushClipRect(dl, x1 + TRI_W + 4, y1, x2 - 3, y2, true)
+    ImGui.DrawList_AddText(dl, x1 + TRI_W + 5, y1 + 5, 0xFFFFFFFF, label)
+    ImGui.DrawList_PopClipRect(dl)
+    if started and rec.t_end and rec.t_end > rec.t then
+      local frac = clamp((now - rec.t) / (rec.t_end - rec.t), 0, 1)
+      ImGui.DrawList_AddRectFilled(dl, x1 + TRI_W, y2 - 3, x1 + TRI_W + (x2 - x1 - TRI_W) * frac, y2, C.rec)
+    end
   else
     ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, hovered and C.slot_hov or C.slot, 2)
     local has_clips = next(col.slots) ~= nil
-    if has_clips then
+    if armed then
+      local rc = (hovered and on_button) and C.rec or 0xA04040FF
+      ImGui.DrawList_AddCircleFilled(dl, x1 + 11, y1 + CELL_H / 2, 5, rc)
+    elseif has_clips then
       local sq = (hovered and on_button) and C.text or 0x5A5A5AFF
       draw_stop_square(dl, x1 + 7, y1 + 8, 8, sq)
     end
@@ -1516,6 +1862,10 @@ local function draw_cell(dl, ci, s, col)
       if clip then
         trigger_clip(ci, s)
         gate_mouse = { ci, s }
+      elseif is_rec then
+        rec_slot_click()
+      elseif armed and not rec then
+        start_record(ci, s)
       else
         stop_column(ci)
       end
@@ -1666,6 +2016,18 @@ local function draw_strip(id, tr, x, w, stop_cb, stop_label)
     if colored_button('S##s' .. id, solo, 0x4FA0F0FF, 26, 20) then
       reaper.SetMediaTrackInfo_Value(tr, 'I_SOLO', solo and 0 or 2)
     end
+    local armed = track_armed(tr)
+    ImGui.SetCursorPos(ctx, bx + 30, 34)
+    if colored_button('R##r' .. id, armed, C.rec, 26, 20) then
+      reaper.SetMediaTrackInfo_Value(tr, 'I_RECARM', armed and 0 or 1)
+    end
+    if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Arm: empty slots become record buttons') end
+    local mon = reaper.GetMediaTrackInfo_Value(tr, 'I_RECMON') > 0
+    ImGui.SetCursorPos(ctx, bx + 30, 58)
+    if colored_button('I##i' .. id, mon, 0x60C0A0FF, 26, 20) then
+      reaper.SetMediaTrackInfo_Value(tr, 'I_RECMON', mon and 0 or 1)
+    end
+    if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Input monitoring') end
   end
   ImGui.SetCursorPos(ctx, bx, 82)
   ImGui.SetNextItemWidth(ctx, w - 50)
@@ -1683,9 +2045,8 @@ end
 local function draw_footer()
   for ci, col in ipairs(state.columns) do
     local x = (ci - 1) * (CELL_W + GAP)
-    local playing = col._play ~= nil
     draw_strip('c' .. ci, column_track(col), x, CELL_W, function() stop_column(ci) end,
-      playing and 'Stop' or ' ')
+      column_has_audio(col) and 'Stop' or ' ')
   end
   ImGui.SetCursorPos(ctx, #state.columns * (CELL_W + GAP), 0)
   ImGui.Dummy(ctx, 1, 1)
@@ -1795,6 +2156,7 @@ end
 ------------------------------------------------------------------------------
 local function loop()
   tick_engine()
+  tick_rec()
   ctl_poll()
   if gate_mouse and not ImGui.IsMouseDown(ctx, 0) then
     release_clip(gate_mouse[1], gate_mouse[2])
@@ -1817,6 +2179,7 @@ local function loop()
 end
 
 reaper.atexit(function()
+  if rec then restore_rec_settings(rec) rec = nil end
   ctl_clear_leds()
   stop_all_now()
   if dirty then save_state() end

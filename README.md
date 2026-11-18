@@ -26,6 +26,16 @@ A session-view clip launcher for REAPER, written as a Lua ReaScript. Columns are
 - Clip options include a launch mode (Trigger, Toggle or Gate), a quantize value that overrides the global one, and a follow action (Next, Random and others) that fires after N bars.
 - Keys: Space plays and stops, the arrow keys move the selection, Enter launches, Delete removes a clip, Ctrl+C/V copy and paste, Ctrl+Z / Ctrl+Shift+Z undo and redo.
 
+### Recording
+
+1. Arm a column with its **R** button. Pick the input in the column header's right-click menu (Record input), and turn on monitoring with **I** if you want to hear the input.
+2. Choose a length in the toolbar's **Rec** box (Open, or 1 to 16 bars).
+3. Click the ● in an empty slot. Recording starts at the next quantize point; if the transport is stopped, it starts after one bar of pre-roll.
+4. Fixed-length recordings end by themselves. Open recordings end at the next quantize point after you click the slot again.
+5. The take is trimmed, glued to a new file, loaded into the slot and starts looping straight away. The temporary item is removed from the arrangement.
+
+Turn off *Preferences → Recording → Prompt to save/delete/rename new files*, or REAPER shows a dialog after every recording.
+
 ### MIDI controller
 
 Click **Controller** in the toolbar, enable it, then pick a layout, an input and an output (the output drives the LEDs).

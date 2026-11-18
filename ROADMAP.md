@@ -25,11 +25,15 @@ Status: `[x]` done · `[~]` in progress / partial · `[ ]` planned
   - [x] On-screen box showing which part of the grid the controller covers
 
 ## Phase 2: recording (v0.3)
-- [ ] Record into a slot, starting at the next quantize point
+- [x] Record into a slot, starting at the next quantize point (arm the column; empty slots show ●)
   - Planned approach: record-arm the column's track, set REAPER to time-selection auto-punch, and set the
     time selection to [launch point, launch point + N bars]. When recording finishes, move the new item's
     file into the slot and delete the item. Restore the record mode, arm state and time selection afterwards.
-  - Fixed-length recording (1, 2, 4 or 8 bars) or open-ended recording that a second click ends at the next quantize point
+  - [x] Fixed-length recording (1 to 16 bars) or open-ended recording that a second click ends at the next quantize point
+  - [x] One bar of pre-roll when recording starts with the transport stopped
+  - [x] The new clip starts playing as soon as recording ends
+  - [x] Arm and input-monitoring buttons per column; input picker in the column header menu
+  - [ ] Check that switching from record back to play is seamless on every setup (see known limitations)
 - [ ] "Capture": send whatever played in the last N bars on a track to a slot
 - [ ] Overdub on loop (MIDI)
 
@@ -62,4 +66,6 @@ Status: `[x]` done · `[~]` in progress / partial · `[ ]` planned
 ## Known limitations
 - Without bar quantization, launches can start up to ~30 ms late (one UI frame); the start offset is corrected so the clip stays in phase.
 - Repeat/loop jumps in REAPER's transport reschedule queued launches, but clips that are already playing keep running.
+- Recording: if REAPER's "Prompt to save/delete/rename new files" preference is on, a dialog appears after each recording. Turn it off for seamless recording.
+- Recording leaves the raw take file next to the glued file in the project's media folder (Clean current project directory removes it).
 - Undo only covers ReaSession's own data, not track changes made from the mixer strip (those are REAPER's).
