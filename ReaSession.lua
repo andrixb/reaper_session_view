@@ -1,0 +1,1287 @@
+-- @description ReaSession - Session-view clip launcher for REAPER
+-- @version 0.1.0
+-- @about
+--   A grid of clip slots (columns = REAPER tracks, rows = scenes) with
+--   tempo-synced, quantized clip launching, in the style of a "session view".
+--   Requires: ReaImGui (0.9+) and SWS (2.13+), both available via ReaPack.
+
+local SCRIPT_NAME = 'ReaSession'
+local EXT_SECTION = 'ReaSession'
+
+------------------------------------------------------------------------------
+-- Dependencies
+------------------------------------------------------------------------------
+if not reaper.ImGui_GetBuiltinPath then
+  reaper.MB('ReaSession needs the ReaImGui extension (v0.9 or newer).\n\n' ..
+    'Install it with ReaPack:\nExtensions > ReaPack > Browse packages > search "ReaImGui"',
+    SCRIPT_NAME, 0)
+  return
+end
+if not reaper.CF_CreatePreview or not reaper.BR_GetMediaTrackByGUID then
+  reaper.MB('ReaSession needs the SWS extension (v2.13 or newer).\n\n' ..
+    'Install it with ReaPack (Extensions > ReaPack > Browse packages > "SWS")\n' ..
+    'or from https://www.sws-extension.org', SCRIPT_NAME, 0)
+  return
+end
+
+package.path = reaper.ImGui_GetBuiltinPath() .. '/?.lua'
+local ImGui = require 'imgui' '0.9'
+
+------------------------------------------------------------------------------
+-- Constants
+------------------------------------------------------------------------------
+local CELL_W, CELL_H, GAP = 124, 24, 2
+local HEADER_H, FOOTER_H, SCENE_W = 26, 150, 150
+local TRI_W = 20
+
+local QUANT = {
+  { label = 'None',   kind = 'none' },
+  { label = '1/16',   kind = 'qn',  qn = 0.25 },
+  { label = '1/8',    kind = 'qn',  qn = 0.5 },
+  { label = '1/4',    kind = 'qn',  qn = 1 },
+  { label = '1 Bar',  kind = 'bar', bars = 1 },
+  { label = '2 Bars', kind = 'bar', bars = 2 },
+  { label = '4 Bars', kind = 'bar', bars = 4 },
+  { label = '8 Bars', kind = 'bar', bars = 8 },
+}
+
+local PALETTE = {
+  0xE8615AFF, 0xF0924AFF, 0xE9C04CFF, 0xF4EC74FF, 0xB5DE5EFF, 0x6BCB5FFF,
+  0x4DC9A0FF, 0x5ED6E0FF, 0x5AA9EEFF, 0x6E7FE8FF, 0x9B78E6FF, 0xD67BDCFF,
+  0xEC7FAEFF, 0xC9A27EFF, 0xA8B2BBFF, 0xEDEDEDFF,
+}
+
+local C = {
+  bg        = 0x1B1B1BFF,
+  panel     = 0x242424FF,
+  slot      = 0x353535FF,
+  slot_hov  = 0x424242FF,
+  slot_line = 0x2C2C2CFF,
+  text      = 0xDDDDDDFF,
+  text_dim  = 0x8A8A8AFF,
+  text_dark = 0x151515FF,
+  accent    = 0xFFA43AFF,
+  play      = 0x5CE05CFF,
+  queued    = 0x9CF09CFF,
+  stop      = 0x9A9A9AFF,
+  sel       = 0xFFFFFFFF,
+  missing   = 0xE04848FF,
+  meter_lo  = 0x4FD05AFF,
+  meter_mid = 0xE0D040FF,
+  meter_hi  = 0xE84040FF,
+}
+
+------------------------------------------------------------------------------
+-- Small helpers
+------------------------------------------------------------------------------
+local function clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
+
+local function basename(path)
+  local name = path:match('([^/\\]+)$') or path
+  return (name:gsub('%.[^%.]+$', ''))
+end
+
+local function rgba_from_native(native)
+  local r, g, b = reaper.ColorFromNative(native & 0xFFFFFF)
+  return (r << 24) | (g << 16) | (b << 8) | 0xFF
+end
+
+local function luminance(col)
+  local r, g, b = (col >> 24) & 0xFF, (col >> 16) & 0xFF, (col >> 8) & 0xFF
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255
+end
+
+local function shade(col, f)
+  local r, g, b, a = (col >> 24) & 0xFF, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF
+  r, g, b = clamp(math.floor(r * f), 0, 255), clamp(math.floor(g * f), 0, 255), clamp(math.floor(b * f), 0, 255)
+  return (r << 24) | (g << 16) | (b << 8) | a
+end
+
+local function blink(rate) return math.floor(reaper.time_precise() * (rate or 4)) % 2 == 0 end
+
+local function db_to_lin(db) if db <= -60 then return 0 end return 10 ^ (db / 20) end
+local function lin_to_db(v) if v <= 0.000001 then return -60 end return math.max(-60, 20 * math.log(v, 10)) end
+
+------------------------------------------------------------------------------
+-- Serialization (runtime keys starting with "_" are never saved)
+------------------------------------------------------------------------------
+local function serialize(v)
+  local t = type(v)
+  if t == 'number' then
+    if v ~= v or v == math.huge or v == -math.huge then return '0' end
+    if math.type(v) == 'integer' then return tostring(v) end
+    return string.format('%.17g', v)
+  elseif t == 'string' then return string.format('%q', v)
+  elseif t == 'boolean' then return tostring(v)
+  elseif t == 'table' then
+    local parts = {}
+    for k, val in pairs(v) do
+      local vt = type(val)
+      if vt == 'number' or vt == 'string' or vt == 'boolean' or vt == 'table' then
+        if type(k) == 'number' then
+          parts[#parts + 1] = '[' .. serialize(k) .. ']=' .. serialize(val)
+        elseif type(k) == 'string' and k:sub(1, 1) ~= '_' then
+          parts[#parts + 1] = '[' .. string.format('%q', k) .. ']=' .. serialize(val)
+        end
+      end
+    end
+    return '{' .. table.concat(parts, ',') .. '}'
+  end
+  return 'nil'
+end
+
+local function deserialize(s)
+  if not s or s == '' then return nil end
+  local f = load('return ' .. s, 'state', 't', {})
+  if not f then return nil end
+  local ok, res = pcall(f)
+  if ok and type(res) == 'table' then return res end
+end
+
+local function copy_clip(c)
+  local n = {}
+  for k, v in pairs(c) do
+    if type(k) ~= 'string' or k:sub(1, 1) ~= '_' then n[k] = v end
+  end
+  return n
+end
+
+------------------------------------------------------------------------------
+-- State
+------------------------------------------------------------------------------
+local state            -- persisted per project
+local dirty = false
+local cur_proj, cur_proj_fn
+local sel = { kind = 'cell', c = 1, s = 1 }
+local clipboard
+local src_trash = {}   -- PCM sources waiting to be destroyed
+local was_playing = false
+local last_bpm
+local grid_scroll_x, grid_scroll_y = 0, 0
+
+local function default_state()
+  local st = { version = 1, quantize = 5, stop_with_transport = true, sample_sync = true,
+               columns = {}, scenes = {} }
+  for i = 1, 8 do st.scenes[i] = { name = tostring(i) } end
+  return st
+end
+
+local function mark_dirty() dirty = true end
+
+local function save_state()
+  reaper.SetProjExtState(0, EXT_SECTION, 'state', serialize(state))
+  dirty = false
+end
+
+local function load_state()
+  local rv, s = reaper.GetProjExtState(0, EXT_SECTION, 'state')
+  state = (rv == 1 and deserialize(s)) or default_state()
+  state.columns = state.columns or {}
+  state.scenes = state.scenes or {}
+  for _, col in ipairs(state.columns) do col.slots = col.slots or {} end
+  if not QUANT[state.quantize or 0] then state.quantize = 5 end
+  if state.sample_sync == nil then state.sample_sync = true end
+  sel = { kind = 'cell', c = 1, s = 1 }
+end
+
+local function slot_clip(col, s) return col and col.slots[s] end
+
+------------------------------------------------------------------------------
+-- Tracks
+------------------------------------------------------------------------------
+local function column_track(col)
+  if col._track and reaper.ValidatePtr2(0, col._track, 'MediaTrack*') then return col._track end
+  col._track = nil
+  if col.guid then
+    local tr = reaper.BR_GetMediaTrackByGUID(0, col.guid)
+    if tr then col._track = tr end
+  end
+  return col._track
+end
+
+local function column_name(col, ci)
+  local tr = column_track(col)
+  if tr then
+    local _, name = reaper.GetTrackName(tr)
+    return name
+  end
+  return (col.name or ('Column ' .. ci)) .. ' (no track)'
+end
+
+local function column_color(col)
+  local tr = column_track(col)
+  if tr then
+    local native = reaper.GetTrackColor(tr)
+    if native ~= 0 then return rgba_from_native(native) end
+  end
+  return 0x6A6A6AFF
+end
+
+local function add_column_for_track(tr)
+  local col = { guid = reaper.GetTrackGUID(tr), slots = {} }
+  state.columns[#state.columns + 1] = col
+  mark_dirty()
+  return col
+end
+
+local function add_column_new_track()
+  reaper.Undo_BeginBlock()
+  local idx = reaper.CountTracks(0)
+  reaper.InsertTrackAtIndex(idx, true)
+  local tr = reaper.GetTrack(0, idx)
+  reaper.GetSetMediaTrackInfo_String(tr, 'P_NAME', 'Clips ' .. (#state.columns + 1), true)
+  reaper.TrackList_AdjustWindows(false)
+  reaper.Undo_EndBlock('ReaSession: add column', -1)
+  add_column_for_track(tr)
+end
+
+local function add_columns_from_selected_tracks()
+  local n = reaper.CountSelectedTracks(0)
+  for i = 0, n - 1 do
+    local tr = reaper.GetSelectedTrack(0, i)
+    local guid = reaper.GetTrackGUID(tr)
+    local exists = false
+    for _, col in ipairs(state.columns) do if col.guid == guid then exists = true end end
+    if not exists then add_column_for_track(tr) end
+  end
+  if n == 0 then reaper.MB('Select one or more tracks in REAPER first.', SCRIPT_NAME, 0) end
+end
+
+------------------------------------------------------------------------------
+-- Clip sources
+------------------------------------------------------------------------------
+local function trash_source(clip)
+  if clip and clip._src then
+    src_trash[#src_trash + 1] = { src = clip._src, t = reaper.time_precise() }
+    clip._src = nil
+  end
+end
+
+local function gc_sources()
+  local now = reaper.time_precise()
+  for i = #src_trash, 1, -1 do
+    if now - src_trash[i].t > 2 then
+      reaper.PCM_Source_Destroy(src_trash[i].src)
+      table.remove(src_trash, i)
+    end
+  end
+end
+
+local function ensure_source(clip)
+  if clip._src then return clip._src end
+  if clip._missing then return nil end
+  if not clip.file or not reaper.file_exists(clip.file) then clip._missing = true return nil end
+  local src = reaper.PCM_Source_CreateFromFile(clip.file)
+  if not src then clip._missing = true return nil end
+  local len, is_qn = reaper.GetMediaSourceLength(src)
+  if is_qn then len = len * 60 / reaper.Master_GetTempo() end
+  clip._src, clip._len = src, len
+  return src
+end
+
+local function clip_len(clip)
+  if not clip._len then ensure_source(clip) end
+  return clip._len or 0
+end
+
+local function qn_per_bar()
+  local num, denom = reaper.TimeMap_GetTimeSigAtTime(0, reaper.GetCursorPosition())
+  if not num or num <= 0 then num, denom = 4, 4 end
+  return num * 4 / denom
+end
+
+-- Guess the clip's native tempo: from the file name ("... 124bpm ...") or
+-- by assuming it is a power-of-two number of bars close to the project tempo.
+local function guess_bpm(len, name)
+  local from_name = tonumber(name:match('(%d%d%d?%.?%d*)%s*[Bb][Pp][Mm]') or '')
+  if from_name and from_name >= 40 and from_name <= 300 then return from_name, true end
+  local proj_bpm = reaper.Master_GetTempo()
+  if len <= 0 then return proj_bpm, false end
+  local best, best_d
+  for _, bars in ipairs({ 0.25, 0.5, 1, 2, 4, 8, 16, 32, 64 }) do
+    local bpm = bars * qn_per_bar() * 60 / len
+    local d = math.abs(math.log(bpm / proj_bpm))
+    if not best_d or d < best_d then best, best_d = bpm, d end
+  end
+  return best, best_d < 0.2
+end
+
+local function new_clip(file, name)
+  local clip = { file = file, name = name or basename(file), gain = 1.0,
+                 color = PALETTE[math.random(#PALETTE)] }
+  local src = ensure_source(clip)
+  local len = clip._len or 0
+  local is_midi = src and reaper.GetMediaSourceType(src):upper():find('MIDI') ~= nil
+  local bpm, confident = guess_bpm(len, clip.name)
+  local bar_secs = qn_per_bar() * 60 / reaper.Master_GetTempo()
+  clip.bpm = math.floor(bpm * 100 + 0.5) / 100
+  -- Loops (>= ~1 bar with a plausible tempo) loop + warp, short sounds are one-shots
+  local looks_like_loop = confident and len >= bar_secs * 0.45
+  clip.loop = looks_like_loop or is_midi
+  clip.warp = looks_like_loop and not is_midi
+  return clip
+end
+
+------------------------------------------------------------------------------
+-- Playback engine (SWS CF_Preview)
+------------------------------------------------------------------------------
+local function transport_playing() return (reaper.GetPlayState() & 1) == 1 end
+
+local function now_pos()
+  if transport_playing() then return reaper.GetPlayPosition2Ex(0) end
+  return reaper.GetCursorPosition()
+end
+
+local function clip_rate(clip)
+  if clip.warp and clip.bpm and clip.bpm > 0 then return reaper.Master_GetTempo() / clip.bpm end
+  return 1
+end
+
+local function preview_alive_pos(p)
+  if not p then return nil end
+  local ok, v = reaper.CF_Preview_GetValue(p, 'D_POSITION')
+  if ok then return v end
+end
+
+local function stop_preview(p)
+  if p then reaper.CF_Preview_Stop(p) end
+end
+
+local function start_preview(col, clip, offset, align)
+  local src = ensure_source(clip)
+  if not src then return nil end
+  local p = reaper.CF_CreatePreview(src)
+  if not p then return nil end
+  local tr = column_track(col)
+  if tr then reaper.CF_Preview_SetOutputTrack(p, 0, tr) end
+  local rate = clip_rate(clip)
+  reaper.CF_Preview_SetValue(p, 'B_LOOP', clip.loop and 1 or 0)
+  reaper.CF_Preview_SetValue(p, 'B_PPITCH', 1)
+  reaper.CF_Preview_SetValue(p, 'D_PLAYRATE', rate)
+  reaper.CF_Preview_SetValue(p, 'D_VOLUME', clip.gain or 1)
+  reaper.CF_Preview_SetValue(p, 'D_FADEINLEN', 0.002)
+  reaper.CF_Preview_SetValue(p, 'D_FADEOUTLEN', 0.008)
+  local len = clip._len or 0
+  local pos = math.max(0, offset or 0) * rate
+  if clip.loop and len > 0 then pos = pos % len end
+  if pos > 0 then reaper.CF_Preview_SetValue(p, 'D_POSITION', pos) end
+  if align then reaper.CF_Preview_SetValue(p, 'D_MEASUREALIGN', 1) end
+  reaper.CF_Preview_Play(p)
+  return p
+end
+
+local function stop_play(col)
+  if col._play then stop_preview(col._play.preview) end
+  col._play = nil
+end
+
+local function cancel_pending(col)
+  if col._pending and col._pending.preview then stop_preview(col._pending.preview) end
+  col._pending = nil
+end
+
+local function stop_all_now()
+  if not state then return end
+  for _, col in ipairs(state.columns) do
+    cancel_pending(col)
+    stop_play(col)
+  end
+end
+
+-- Next quantization point at/after `now`.
+-- Returns: target time, start of the bar before it (for SWS bar alignment), align-able?
+local function next_quant_time(now)
+  local q = QUANT[state.quantize]
+  if q.kind == 'none' then return now, now, false end
+  if q.kind == 'qn' then
+    local qn = reaper.TimeMap2_timeToQN(0, now)
+    local target = math.ceil(qn / q.qn - 1e-6) * q.qn
+    return reaper.TimeMap2_QNToTime(0, target), now, false
+  end
+  local _, measure = reaper.TimeMap2_timeToBeats(0, now)
+  measure = math.floor(measure or 0)
+  local mstart = reaper.TimeMap2_beatsToTime(0, 0, measure)
+  local target = (now - mstart < 0.002) and measure or measure + 1
+  target = math.ceil(target / q.bars) * q.bars
+  local t = reaper.TimeMap2_beatsToTime(0, 0, target)
+  local prev_bar = reaper.TimeMap2_beatsToTime(0, 0, target - 1)
+  return t, prev_bar, state.sample_sync and (t - now) > 0.08
+end
+
+local function start_transport_on_grid()
+  local cur = reaper.GetCursorPosition()
+  if QUANT[state.quantize].kind ~= 'none' then
+    local _, m = reaper.TimeMap2_timeToBeats(0, cur)
+    cur = reaper.TimeMap2_beatsToTime(0, 0, math.floor(m or 0))
+    reaper.SetEditCurPos(cur, false, false)
+  end
+  reaper.OnPlayButton()
+  was_playing = true
+  return cur
+end
+
+-- When should a launch/stop happen? Starts the transport if necessary.
+local function launch_time()
+  if not transport_playing() then
+    local t = start_transport_on_grid()
+    return { t = t, prev_bar = t, align = false, created = t }
+  end
+  local now = now_pos()
+  local t, prev_bar, align = next_quant_time(now)
+  return { t = t, prev_bar = prev_bar, align = align, created = now }
+end
+
+local function launch_clip(ci, s, lt)
+  local col = state.columns[ci]
+  local clip = slot_clip(col, s)
+  if not clip then return end
+  if not ensure_source(clip) then return end
+  lt = lt or launch_time()
+  cancel_pending(col)
+  col._pending = { action = 'launch', slot = s, t = lt.t, prev_bar = lt.prev_bar,
+                   align = lt.align, created = lt.created }
+end
+
+local function stop_column(ci, lt)
+  local col = state.columns[ci]
+  if not col then return end
+  cancel_pending(col)
+  if not col._play then return end
+  if not transport_playing() then stop_play(col) return end
+  lt = lt or launch_time()
+  col._pending = { action = 'stop', t = lt.t, created = lt.created }
+end
+
+local function launch_scene(s)
+  local lt = launch_time()
+  for ci, col in ipairs(state.columns) do
+    if slot_clip(col, s) then launch_clip(ci, s, lt) else stop_column(ci, lt) end
+  end
+  sel = { kind = 'scene', s = s }
+end
+
+local function stop_all_clips()
+  if not transport_playing() then stop_all_now() return end
+  local lt = launch_time()
+  for ci in ipairs(state.columns) do stop_column(ci, lt) end
+end
+
+local function check_project_switch()
+  local proj, fn = reaper.EnumProjects(-1)
+  if proj ~= cur_proj or fn ~= cur_proj_fn then
+    if state then stop_all_now() end
+    cur_proj, cur_proj_fn = proj, fn
+    load_state()
+  end
+end
+
+local function tick_engine()
+  check_project_switch()
+  local playing = transport_playing()
+  if was_playing and not playing then
+    if state.stop_with_transport then stop_all_now()
+    else for _, col in ipairs(state.columns) do cancel_pending(col) end end
+  end
+  was_playing = playing
+
+  local now = now_pos()
+  local bpm = reaper.Master_GetTempo()
+  local bpm_changed = last_bpm and bpm ~= last_bpm
+  last_bpm = bpm
+
+  for _, col in ipairs(state.columns) do
+    -- playing clip still alive?
+    if col._play then
+      local pos = preview_alive_pos(col._play.preview)
+      if not pos then
+        col._play = nil
+      else
+        col._play.pos = pos
+        local clip = slot_clip(col, col._play.slot)
+        if bpm_changed and clip and clip.warp then
+          reaper.CF_Preview_SetValue(col._play.preview, 'D_PLAYRATE', clip_rate(clip))
+        end
+      end
+    end
+
+    local pend = col._pending
+    if pend and playing then
+      -- transport jumped backwards (loop / seek): reschedule
+      if now < pend.created - 0.05 then
+        if pend.preview then stop_preview(pend.preview) pend.preview = nil end
+        local t, prev_bar, align = next_quant_time(now)
+        pend.t, pend.prev_bar, pend.align, pend.created = t, prev_bar, align, now
+      end
+      if pend.action == 'launch' then
+        local clip = slot_clip(col, pend.slot)
+        if not clip then
+          cancel_pending(col)
+        else
+          -- arm a sample-accurate, bar-aligned preview during the bar before the target
+          if pend.align and not pend.preview and now >= pend.prev_bar + 0.01 and now < pend.t - 0.06 then
+            pend.preview = start_preview(col, clip, 0, true)
+            pend.align = pend.preview ~= nil
+          end
+          if now >= pend.t then
+            local p = pend.preview
+            if p and not preview_alive_pos(p) then p = nil end
+            stop_play(col)
+            if not p then p = start_preview(col, clip, now - pend.t, false) end
+            if p then col._play = { slot = pend.slot, preview = p, pos = 0 } end
+            col._pending = nil
+          end
+        end
+      elseif now >= pend.t then
+        stop_play(col)
+        col._pending = nil
+      end
+    end
+  end
+  gc_sources()
+end
+
+------------------------------------------------------------------------------
+-- Editing operations
+------------------------------------------------------------------------------
+local function set_clip(ci, s, clip)
+  local col = state.columns[ci]
+  local old = col.slots[s]
+  if old and old ~= clip then
+    if col._play and col._play.slot == s then stop_play(col) end
+    if col._pending and col._pending.slot == s then cancel_pending(col) end
+    trash_source(old)
+  end
+  col.slots[s] = clip
+  mark_dirty()
+end
+
+local function ensure_scenes(n)
+  while #state.scenes < n do
+    state.scenes[#state.scenes + 1] = { name = tostring(#state.scenes + 1) }
+  end
+end
+
+local function load_files_into(ci, s, files)
+  for i, fn in ipairs(files) do
+    local target = s + i - 1
+    ensure_scenes(target)
+    set_clip(ci, target, new_clip(fn))
+  end
+end
+
+local function import_selected_item(ci, s)
+  local item = reaper.GetSelectedMediaItem(0, 0)
+  if not item then reaper.MB('Select a media item in the arrangement first.', SCRIPT_NAME, 0) return end
+  local take = reaper.GetActiveTake(item)
+  if not take then return end
+  local src = reaper.GetMediaItemTake_Source(take)
+  while reaper.GetMediaSourceParent(src) do src = reaper.GetMediaSourceParent(src) end
+  local fn = reaper.GetMediaSourceFileName(src)
+  if not fn or fn == '' then
+    reaper.MB('That item has no source file (e.g. in-project MIDI).\n' ..
+      'Glue it to a file first, or use an audio item.', SCRIPT_NAME, 0)
+    return
+  end
+  local _, take_name = reaper.GetSetMediaItemTakeInfo_String(take, 'P_NAME', '', false)
+  set_clip(ci, s, new_clip(fn, take_name ~= '' and take_name or nil))
+end
+
+local function browse_file_into(ci, s)
+  local ok, fn = reaper.GetUserFileNameForRead('', 'Load clip', '')
+  if ok and fn ~= '' then load_files_into(ci, s, { fn }) end
+end
+
+local function move_clip(fc, fs, tc, ts, copy)
+  if fc == tc and fs == ts then return end
+  local from = state.columns[fc]
+  local clip = slot_clip(from, fs)
+  if not clip then return end
+  if copy then
+    set_clip(tc, ts, copy_clip(clip))
+  else
+    if from._play and from._play.slot == fs then stop_play(from) end
+    if from._pending and from._pending.slot == fs then cancel_pending(from) end
+    local dest = state.columns[tc].slots[ts]
+    if dest and dest ~= clip then set_clip(tc, ts, nil) end
+    from.slots[fs] = nil
+    state.columns[tc].slots[ts] = clip
+    mark_dirty()
+  end
+end
+
+local function delete_clip(ci, s) set_clip(ci, s, nil) end
+
+local function shift_runtime(col, s_from, delta)
+  for _, key in ipairs({ '_play', '_pending' }) do
+    local r = col[key]
+    if r and r.slot and r.slot >= s_from then r.slot = r.slot + delta end
+  end
+end
+
+local function insert_scene(at)
+  local n = #state.scenes
+  table.insert(state.scenes, at, { name = tostring(at) })
+  for _, col in ipairs(state.columns) do
+    for s = n, at, -1 do col.slots[s + 1] = col.slots[s] end
+    col.slots[at] = nil
+    shift_runtime(col, at, 1)
+  end
+  mark_dirty()
+end
+
+local function duplicate_scene(s)
+  insert_scene(s + 1)
+  state.scenes[s + 1].name = state.scenes[s].name .. ' copy'
+  for _, col in ipairs(state.columns) do
+    if col.slots[s] then col.slots[s + 1] = copy_clip(col.slots[s]) end
+  end
+end
+
+local function delete_scene(at)
+  local n = #state.scenes
+  for _, col in ipairs(state.columns) do
+    if col._play and col._play.slot == at then stop_play(col) end
+    if col._pending and col._pending.slot == at then cancel_pending(col) end
+    trash_source(col.slots[at])
+    for s = at, n - 1 do col.slots[s] = col.slots[s + 1] end
+    col.slots[n] = nil
+    shift_runtime(col, at + 1, -1)
+  end
+  table.remove(state.scenes, at)
+  mark_dirty()
+end
+
+local function remove_column(ci, delete_track)
+  local col = state.columns[ci]
+  cancel_pending(col)
+  stop_play(col)
+  for _, clip in pairs(col.slots) do trash_source(clip) end
+  if delete_track then
+    local tr = column_track(col)
+    if tr then reaper.DeleteTrack(tr) end
+  end
+  table.remove(state.columns, ci)
+  mark_dirty()
+end
+
+local function move_column(ci, delta)
+  local to = ci + delta
+  if to < 1 or to > #state.columns then return end
+  state.columns[ci], state.columns[to] = state.columns[to], state.columns[ci]
+  mark_dirty()
+end
+
+local function clip_to_arrangement(ci, s)
+  local col = state.columns[ci]
+  local clip = slot_clip(col, s)
+  local tr = column_track(col)
+  if not clip or not tr then return end
+  reaper.Undo_BeginBlock()
+  reaper.SetOnlyTrackSelected(tr)
+  reaper.InsertMedia(clip.file, 0)
+  reaper.Undo_EndBlock('ReaSession: insert clip into arrangement', -1)
+end
+
+local function update_live_preview(col, s, clip)
+  if col._play and col._play.slot == s then
+    local p = col._play.preview
+    reaper.CF_Preview_SetValue(p, 'D_VOLUME', clip.gain or 1)
+    reaper.CF_Preview_SetValue(p, 'B_LOOP', clip.loop and 1 or 0)
+    reaper.CF_Preview_SetValue(p, 'D_PLAYRATE', clip_rate(clip))
+  end
+end
+
+------------------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------------------
+local ctx = ImGui.CreateContext(SCRIPT_NAME)
+
+local THEME = {
+  { ImGui.Col_WindowBg,         C.bg },
+  { ImGui.Col_ChildBg,          C.panel },
+  { ImGui.Col_PopupBg,          0x2A2A2AF8 },
+  { ImGui.Col_Border,           0x111111FF },
+  { ImGui.Col_FrameBg,          0x3A3A3AFF },
+  { ImGui.Col_FrameBgHovered,   0x464646FF },
+  { ImGui.Col_FrameBgActive,    0x505050FF },
+  { ImGui.Col_Button,           0x3C3C3CFF },
+  { ImGui.Col_ButtonHovered,    0x4C4C4CFF },
+  { ImGui.Col_ButtonActive,     0x5A5A5AFF },
+  { ImGui.Col_Header,           0x4A4A4AFF },
+  { ImGui.Col_HeaderHovered,    0x5A5A5AFF },
+  { ImGui.Col_HeaderActive,     0x666666FF },
+  { ImGui.Col_SliderGrab,       C.accent },
+  { ImGui.Col_SliderGrabActive, 0xFFC27AFF },
+  { ImGui.Col_CheckMark,        C.accent },
+  { ImGui.Col_Text,             C.text },
+  { ImGui.Col_TextDisabled,     C.text_dim },
+  { ImGui.Col_TitleBg,          0x161616FF },
+  { ImGui.Col_TitleBgActive,    0x202020FF },
+  { ImGui.Col_ScrollbarBg,      0x1E1E1EFF },
+}
+
+local function push_theme()
+  for _, c in ipairs(THEME) do ImGui.PushStyleColor(ctx, c[1], c[2]) end
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_FrameRounding, 2)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_ItemSpacing, 6, 4)
+end
+
+local function pop_theme()
+  ImGui.PopStyleVar(ctx, 2)
+  ImGui.PopStyleColor(ctx, #THEME)
+end
+
+local function colored_button(label, active, on_col, w, h)
+  local n = 0
+  if active then
+    ImGui.PushStyleColor(ctx, ImGui.Col_Button, on_col)
+    ImGui.PushStyleColor(ctx, ImGui.Col_ButtonHovered, shade(on_col, 1.1))
+    ImGui.PushStyleColor(ctx, ImGui.Col_Text, C.text_dark)
+    n = 3
+  end
+  local rv = ImGui.Button(ctx, label, w or 0, h or 0)
+  if n > 0 then ImGui.PopStyleColor(ctx, n) end
+  return rv
+end
+
+local function draw_play_triangle(dl, x, y, size, col)
+  ImGui.DrawList_AddTriangleFilled(dl, x, y, x, y + size, x + size * 0.85, y + size / 2, col)
+end
+
+local function draw_stop_square(dl, x, y, size, col)
+  ImGui.DrawList_AddRectFilled(dl, x, y, x + size, y + size, col)
+end
+
+local function draw_meter(dl, x, y, w, h, tr)
+  ImGui.DrawList_AddRectFilled(dl, x, y, x + w, y + h, 0x111111FF)
+  local cw = (w - 1) / 2
+  for ch = 0, 1 do
+    local db = lin_to_db(reaper.Track_GetPeakInfo(tr, ch))
+    local frac = clamp((db + 60) / 66, 0, 1)
+    local col = db > -0.5 and C.meter_hi or (db > -12 and C.meter_mid or C.meter_lo)
+    local mx = x + ch * (cw + 1)
+    ImGui.DrawList_AddRectFilled(dl, mx, y + h * (1 - frac), mx + cw, y + h, col)
+  end
+end
+
+-- toolbar -------------------------------------------------------------------
+local function draw_toolbar()
+  local playing = transport_playing()
+  if colored_button(' > ##play', playing, C.play, 30) then
+    if playing then reaper.OnPlayButton() else start_transport_on_grid() end
+  end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Play (Space)') end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, ' [] ##stop', 30) then reaper.OnStopButton() end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Stop transport') end
+
+  ImGui.SameLine(ctx, 0, 14)
+  ImGui.SetNextItemWidth(ctx, 80)
+  local bpm = reaper.Master_GetTempo()
+  local rv, nb = ImGui.DragDouble(ctx, '##bpm', bpm, 0.1, 20, 400, '%.2f BPM')
+  if rv then reaper.SetCurrentBPM(0, nb, true) end
+
+  ImGui.SameLine(ctx, 0, 14)
+  local pos = now_pos()
+  local _, measure, _, _, _ = reaper.TimeMap2_timeToBeats(0, pos)
+  local beat_in_bar = reaper.TimeMap2_timeToBeats(0, pos)
+  ImGui.AlignTextToFramePadding(ctx)
+  ImGui.Text(ctx, string.format('%3d.%d', math.floor(measure or 0) + 1, math.floor(beat_in_bar or 0) + 1))
+
+  ImGui.SameLine(ctx, 0, 14)
+  ImGui.Text(ctx, 'Quantize')
+  ImGui.SameLine(ctx)
+  ImGui.SetNextItemWidth(ctx, 80)
+  if ImGui.BeginCombo(ctx, '##quant', QUANT[state.quantize].label) then
+    for i, q in ipairs(QUANT) do
+      if ImGui.Selectable(ctx, q.label, i == state.quantize) then state.quantize = i mark_dirty() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+
+  ImGui.SameLine(ctx, 0, 14)
+  if ImGui.Button(ctx, '+ Track') then add_column_new_track() end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Add a column with a new REAPER track') end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, '+ From selected') then add_columns_from_selected_tracks() end
+  if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, 'Add a column for each selected REAPER track') end
+  ImGui.SameLine(ctx)
+  if ImGui.Button(ctx, '+ Scene') then insert_scene(#state.scenes + 1) end
+
+  ImGui.SameLine(ctx, 0, 14)
+  if ImGui.Button(ctx, 'Options') then ImGui.OpenPopup(ctx, 'options') end
+  if ImGui.BeginPopup(ctx, 'options') then
+    local r1, v1 = ImGui.Checkbox(ctx, 'Stop clips when transport stops', state.stop_with_transport)
+    if r1 then state.stop_with_transport = v1 mark_dirty() end
+    local r2, v2 = ImGui.Checkbox(ctx, 'Sample-accurate bar sync (SWS)', state.sample_sync)
+    if r2 then state.sample_sync = v2 mark_dirty() end
+    ImGui.Separator(ctx)
+    ImGui.TextDisabled(ctx, 'Keys: Space play/stop, Enter launch,')
+    ImGui.TextDisabled(ctx, 'arrows select, Del delete, Ctrl+C/V copy/paste')
+    ImGui.EndPopup(ctx)
+  end
+end
+
+-- column header ---------------------------------------------------------------
+local function draw_headers()
+  local dl = ImGui.GetWindowDrawList(ctx)
+  for ci, col in ipairs(state.columns) do
+    local x = (ci - 1) * (CELL_W + GAP)
+    ImGui.SetCursorPos(ctx, x, 2)
+    ImGui.InvisibleButton(ctx, '##hdr' .. ci, CELL_W, HEADER_H - 4)
+    local x1, y1 = ImGui.GetItemRectMin(ctx)
+    local x2, y2 = ImGui.GetItemRectMax(ctx)
+    local tcol = column_color(col)
+    local hov = ImGui.IsItemHovered(ctx)
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, hov and 0x3A3A3AFF or 0x303030FF, 2)
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x1 + 4, y2, tcol, 2)
+    ImGui.DrawList_PushClipRect(dl, x1 + 8, y1, x2 - 4, y2, true)
+    ImGui.DrawList_AddText(dl, x1 + 9, y1 + 4, column_track(col) and C.text or C.missing, column_name(col, ci))
+    ImGui.DrawList_PopClipRect(dl)
+
+    local tr = column_track(col)
+    if ImGui.IsItemClicked(ctx, 0) and tr then reaper.SetOnlyTrackSelected(tr) end
+    if ImGui.IsItemHovered(ctx) and ImGui.IsMouseDoubleClicked(ctx, 0) and tr then
+      reaper.TrackFX_Show(tr, 0, 1)
+    end
+    if ImGui.BeginPopupContextItem(ctx, '##hdrctx' .. ci) then
+      if tr then
+        local _, name = reaper.GetTrackName(tr)
+        ImGui.SetNextItemWidth(ctx, 160)
+        local rv, nn = ImGui.InputText(ctx, 'Name', name)
+        if rv then reaper.GetSetMediaTrackInfo_String(tr, 'P_NAME', nn, true) end
+        if ImGui.MenuItem(ctx, 'Show FX chain') then reaper.TrackFX_Show(tr, 0, 1) end
+      end
+      if ImGui.MenuItem(ctx, 'Map to selected track') then
+        local st = reaper.GetSelectedTrack(0, 0)
+        if st then
+          stop_play(col) cancel_pending(col)
+          col.guid, col._track = reaper.GetTrackGUID(st), nil
+          mark_dirty()
+        end
+      end
+      ImGui.Separator(ctx)
+      if ImGui.MenuItem(ctx, 'Move left', nil, false, ci > 1) then move_column(ci, -1) end
+      if ImGui.MenuItem(ctx, 'Move right', nil, false, ci < #state.columns) then move_column(ci, 1) end
+      ImGui.Separator(ctx)
+      if ImGui.MenuItem(ctx, 'Remove column (keep track)') then remove_column(ci, false) end
+      if ImGui.MenuItem(ctx, 'Remove column and delete track') then remove_column(ci, true) end
+      ImGui.EndPopup(ctx)
+      if not state.columns[ci] then return end
+    end
+  end
+  ImGui.SetCursorPos(ctx, #state.columns * (CELL_W + GAP), 0)
+  ImGui.Dummy(ctx, 1, 1)
+end
+
+-- clip properties popup -----------------------------------------------------
+local function clip_menu(ci, s, clip)
+  local col = state.columns[ci]
+  if ImGui.MenuItem(ctx, 'Launch', 'Enter') then launch_clip(ci, s) end
+  if ImGui.MenuItem(ctx, 'Stop column') then stop_column(ci) end
+  ImGui.Separator(ctx)
+  ImGui.SetNextItemWidth(ctx, 180)
+  local rv, nn = ImGui.InputText(ctx, 'Name', clip.name)
+  if rv then clip.name = nn mark_dirty() end
+
+  if ImGui.BeginMenu(ctx, 'Color') then
+    for i, pc in ipairs(PALETTE) do
+      if ImGui.ColorButton(ctx, '##pal' .. i, pc, ImGui.ColorEditFlags_NoTooltip, 20, 20) then
+        clip.color = pc mark_dirty()
+      end
+      if i % 8 ~= 0 then ImGui.SameLine(ctx, 0, 3) end
+    end
+    ImGui.EndMenu(ctx)
+  end
+
+  local r1, loop = ImGui.Checkbox(ctx, 'Loop', clip.loop)
+  if r1 then clip.loop = loop mark_dirty() update_live_preview(col, s, clip) end
+  local r2, warp = ImGui.Checkbox(ctx, 'Warp to project tempo', clip.warp)
+  if r2 then clip.warp = warp mark_dirty() update_live_preview(col, s, clip) end
+
+  ImGui.SetNextItemWidth(ctx, 120)
+  local r3, bpm = ImGui.DragDouble(ctx, 'Clip tempo (BPM)', clip.bpm or 120, 0.05, 20, 400, '%.2f')
+  if r3 then clip.bpm = bpm mark_dirty() update_live_preview(col, s, clip) end
+  local len = clip_len(clip)
+  if len > 0 and clip.bpm then
+    local qn = len * clip.bpm / 60
+    ImGui.TextDisabled(ctx, string.format('Length: %.2fs = %.2f beats (%.2f bars)', len, qn, qn / qn_per_bar()))
+    ImGui.SameLine(ctx)
+    if ImGui.SmallButton(ctx, 'x2') then clip.bpm = clip.bpm * 2 mark_dirty() update_live_preview(col, s, clip) end
+    ImGui.SameLine(ctx)
+    if ImGui.SmallButton(ctx, '/2') then clip.bpm = clip.bpm / 2 mark_dirty() update_live_preview(col, s, clip) end
+  end
+
+  ImGui.SetNextItemWidth(ctx, 120)
+  local db = lin_to_db(clip.gain or 1)
+  local r4, ndb = ImGui.SliderDouble(ctx, 'Gain (dB)', db, -60, 12, '%.1f')
+  if r4 then clip.gain = db_to_lin(ndb) mark_dirty() update_live_preview(col, s, clip) end
+
+  ImGui.Separator(ctx)
+  if ImGui.MenuItem(ctx, 'Replace with file...') then browse_file_into(ci, s) end
+  if ImGui.MenuItem(ctx, 'Replace with selected item') then import_selected_item(ci, s) end
+  if ImGui.MenuItem(ctx, 'Insert into arrangement at edit cursor') then clip_to_arrangement(ci, s) end
+  if ImGui.MenuItem(ctx, 'Show in Media Explorer') then reaper.OpenMediaExplorer(clip.file, false) end
+  ImGui.Separator(ctx)
+  if ImGui.MenuItem(ctx, 'Copy', 'Ctrl+C') then clipboard = copy_clip(clip) end
+  if ImGui.MenuItem(ctx, 'Delete', 'Del') then delete_clip(ci, s) end
+  ImGui.TextDisabled(ctx, clip.file)
+end
+
+local function empty_menu(ci, s)
+  if ImGui.MenuItem(ctx, 'Load file...') then browse_file_into(ci, s) end
+  if ImGui.MenuItem(ctx, 'Import selected item') then import_selected_item(ci, s) end
+  if ImGui.MenuItem(ctx, 'Paste', 'Ctrl+V', false, clipboard ~= nil) then set_clip(ci, s, copy_clip(clipboard)) end
+  ImGui.Separator(ctx)
+  if ImGui.MenuItem(ctx, 'Stop column') then stop_column(ci) end
+end
+
+-- grid ----------------------------------------------------------------------
+local function draw_cell(dl, ci, s, col)
+  local clip = col.slots[s]
+  local x, y = (ci - 1) * (CELL_W + GAP), (s - 1) * (CELL_H + GAP)
+  ImGui.SetCursorPos(ctx, x, y)
+  ImGui.InvisibleButton(ctx, '##cell' .. ci .. '_' .. s, CELL_W, CELL_H)
+  local x1, y1 = ImGui.GetItemRectMin(ctx)
+  local x2, y2 = ImGui.GetItemRectMax(ctx)
+  local hovered = ImGui.IsItemHovered(ctx)
+  local mx = ImGui.GetMousePos(ctx)
+  local on_button = (mx - x1) < TRI_W
+
+  local is_playing = col._play and col._play.slot == s
+  local pend = col._pending
+  local queued_launch = pend and pend.action == 'launch' and pend.slot == s
+  local queued_stop = pend and pend.action == 'stop' and is_playing
+
+  if clip then
+    local base = clip.color or PALETTE[1]
+    if clip._missing then base = 0x553333FF end
+    local bg = is_playing and base or shade(base, hovered and 0.9 or 0.78)
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, bg, 2)
+    -- launch button area
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x1 + TRI_W, y2, shade(bg, 0.75), 2)
+    local tri_col = luminance(bg) > 0.55 and 0x202020FF or 0xE8E8E8FF
+    if is_playing and not queued_stop then
+      tri_col = C.play
+    elseif queued_launch then
+      tri_col = blink(6) and C.queued or tri_col
+    end
+    if queued_stop then
+      if blink(6) then draw_stop_square(dl, x1 + 6, y1 + 7, 9, C.text_dark) else draw_play_triangle(dl, x1 + 6, y1 + 6, 11, C.play) end
+    else
+      draw_play_triangle(dl, x1 + 6, y1 + 6, 11, tri_col)
+    end
+    -- name
+    ImGui.DrawList_PushClipRect(dl, x1 + TRI_W + 4, y1, x2 - 3, y2, true)
+    local tcol = luminance(bg) > 0.55 and C.text_dark or 0xFFFFFFFF
+    ImGui.DrawList_AddText(dl, x1 + TRI_W + 5, y1 + 5, tcol, clip._missing and ('? ' .. clip.name) or clip.name)
+    ImGui.DrawList_PopClipRect(dl)
+    -- loop marker
+    if clip.loop then ImGui.DrawList_AddCircleFilled(dl, x2 - 5, y1 + 5, 2, shade(tcol, 0.8)) end
+    -- progress
+    if is_playing then
+      local len = clip._len or 0
+      if len > 0 then
+        local frac = ((col._play.pos or 0) % len) / len
+        ImGui.DrawList_AddRectFilled(dl, x1 + TRI_W, y2 - 3, x1 + TRI_W + (x2 - x1 - TRI_W) * frac, y2, 0xFFFFFFCC)
+      end
+    end
+  else
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, hovered and C.slot_hov or C.slot, 2)
+    local has_clips = next(col.slots) ~= nil
+    if has_clips then
+      local sq = (hovered and on_button) and C.text or 0x5A5A5AFF
+      draw_stop_square(dl, x1 + 7, y1 + 8, 8, sq)
+    end
+  end
+
+  if sel.kind == 'cell' and sel.c == ci and sel.s == s then
+    ImGui.DrawList_AddRect(dl, x1, y1, x2, y2, C.sel, 2, 0, 1.5)
+  end
+
+  -- interaction
+  if ImGui.IsItemClicked(ctx, 0) then
+    sel = { kind = 'cell', c = ci, s = s }
+    if on_button then
+      if clip then launch_clip(ci, s) else stop_column(ci) end
+    end
+  end
+  if hovered and ImGui.IsMouseDoubleClicked(ctx, 0) and not on_button then
+    if clip then launch_clip(ci, s) else browse_file_into(ci, s) end
+  end
+  if hovered and clip then
+    ImGui.SetTooltip(ctx, clip.name .. (clip._missing and '\n(file missing)' or '') ..
+      '\nClick triangle or double-click to launch. Right-click for options.')
+  end
+
+  if clip and ImGui.BeginDragDropSource(ctx, ImGui.DragDropFlags_None) then
+    ImGui.SetDragDropPayload(ctx, 'RS_CLIP', ci .. ',' .. s)
+    ImGui.Text(ctx, clip.name)
+    ImGui.TextDisabled(ctx, 'Hold Alt/Ctrl to copy')
+    ImGui.EndDragDropSource(ctx)
+  end
+  if ImGui.BeginDragDropTarget(ctx) then
+    local ok, payload = ImGui.AcceptDragDropPayload(ctx, 'RS_CLIP')
+    if ok then
+      local fc, fs = payload:match('(%d+),(%d+)')
+      local mods = ImGui.GetKeyMods(ctx)
+      local copy = (mods & (ImGui.Mod_Alt | ImGui.Mod_Ctrl)) ~= 0
+      move_clip(tonumber(fc), tonumber(fs), ci, s, copy)
+    end
+    local okf, count = ImGui.AcceptDragDropPayloadFiles(ctx)
+    if okf then
+      local files = {}
+      for i = 0, count - 1 do
+        local _, fn = ImGui.GetDragDropPayloadFile(ctx, i)
+        files[#files + 1] = fn
+      end
+      load_files_into(ci, s, files)
+    end
+    ImGui.EndDragDropTarget(ctx)
+  end
+
+  if ImGui.BeginPopupContextItem(ctx, '##ctx' .. ci .. '_' .. s) then
+    sel = { kind = 'cell', c = ci, s = s }
+    if col.slots[s] then clip_menu(ci, s, col.slots[s]) else empty_menu(ci, s) end
+    ImGui.EndPopup(ctx)
+  end
+end
+
+local function draw_grid()
+  local dl = ImGui.GetWindowDrawList(ctx)
+  if #state.columns == 0 then
+    ImGui.SetCursorPos(ctx, 16, 16)
+    ImGui.TextDisabled(ctx, 'No columns yet. Use "+ Track" or "+ From selected" in the toolbar.')
+    ImGui.SetCursorPos(ctx, 16, 36)
+    ImGui.TextDisabled(ctx, 'Then drag audio files from Finder onto the slots.')
+    return
+  end
+  for s = 1, #state.scenes do
+    for ci = 1, #state.columns do
+      local col = state.columns[ci]
+      if not col then break end
+      draw_cell(dl, ci, s, col)
+    end
+  end
+  ImGui.SetCursorPos(ctx, #state.columns * (CELL_W + GAP), #state.scenes * (CELL_H + GAP))
+  ImGui.Dummy(ctx, 1, 1)
+end
+
+local function draw_scenes()
+  local dl = ImGui.GetWindowDrawList(ctx)
+  for s, scene in ipairs(state.scenes) do
+    ImGui.SetCursorPos(ctx, 4, (s - 1) * (CELL_H + GAP))
+    ImGui.InvisibleButton(ctx, '##scene' .. s, SCENE_W - 8, CELL_H)
+    local x1, y1 = ImGui.GetItemRectMin(ctx)
+    local x2, y2 = ImGui.GetItemRectMax(ctx)
+    local hov = ImGui.IsItemHovered(ctx)
+    local active = false
+    for _, col in ipairs(state.columns) do
+      if col._play and col._play.slot == s then active = true break end
+    end
+    ImGui.DrawList_AddRectFilled(dl, x1, y1, x2, y2, hov and 0x4A4A4AFF or 0x3A3A3AFF, 2)
+    draw_play_triangle(dl, x1 + 6, y1 + 6, 11, active and C.play or 0xBBBBBBFF)
+    ImGui.DrawList_PushClipRect(dl, x1 + TRI_W + 4, y1, x2 - 3, y2, true)
+    ImGui.DrawList_AddText(dl, x1 + TRI_W + 5, y1 + 5, C.text, scene.name or tostring(s))
+    ImGui.DrawList_PopClipRect(dl)
+    if sel.kind == 'scene' and sel.s == s then
+      ImGui.DrawList_AddRect(dl, x1, y1, x2, y2, C.sel, 2, 0, 1.5)
+    end
+    if ImGui.IsItemClicked(ctx, 0) then launch_scene(s) end
+    if ImGui.BeginPopupContextItem(ctx, '##scenectx' .. s) then
+      ImGui.SetNextItemWidth(ctx, 160)
+      local rv, nn = ImGui.InputText(ctx, 'Name', scene.name or '')
+      if rv then scene.name = nn mark_dirty() end
+      if ImGui.MenuItem(ctx, 'Launch scene') then launch_scene(s) end
+      ImGui.Separator(ctx)
+      if ImGui.MenuItem(ctx, 'Insert scene above') then insert_scene(s) end
+      if ImGui.MenuItem(ctx, 'Insert scene below') then insert_scene(s + 1) end
+      if ImGui.MenuItem(ctx, 'Duplicate scene') then duplicate_scene(s) end
+      if ImGui.MenuItem(ctx, 'Delete scene', nil, false, #state.scenes > 1) then delete_scene(s) end
+      ImGui.EndPopup(ctx)
+      if not state.scenes[s] then break end
+    end
+  end
+  ImGui.SetCursorPos(ctx, 0, #state.scenes * (CELL_H + GAP) + 40)
+  ImGui.Dummy(ctx, 1, 1)
+end
+
+-- mixer footer ----------------------------------------------------------------
+local function draw_strip(id, tr, x, w, stop_cb, stop_label)
+  local dl = ImGui.GetWindowDrawList(ctx)
+  ImGui.SetCursorPos(ctx, x, 6)
+  if ImGui.Button(ctx, stop_label .. '##stop' .. id, w, 22) then stop_cb() end
+  if not tr then return end
+
+  local fader_h = FOOTER_H - 62
+  ImGui.SetCursorPos(ctx, x + 4, 34)
+  local vol = reaper.GetMediaTrackInfo_Value(tr, 'D_VOL')
+  local db = lin_to_db(vol)
+  local rv, ndb = ImGui.VSliderDouble(ctx, '##vol' .. id, 22, fader_h, db, -60, 12, '')
+  if rv then reaper.SetMediaTrackInfo_Value(tr, 'D_VOL', db_to_lin(ndb)) end
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, string.format('%.1f dB (double-click: 0 dB)', db))
+    if ImGui.IsMouseDoubleClicked(ctx, 0) then reaper.SetMediaTrackInfo_Value(tr, 'D_VOL', 1) end
+  end
+  local fx1, fy1 = ImGui.GetItemRectMin(ctx)
+  draw_meter(dl, fx1 + 26, fy1, 10, fader_h, tr)
+
+  local bx = x + 46
+  local mute = reaper.GetMediaTrackInfo_Value(tr, 'B_MUTE') > 0
+  ImGui.SetCursorPos(ctx, bx, 34)
+  if colored_button('M##m' .. id, mute, 0xF0A030FF, 26, 20) then
+    reaper.SetMediaTrackInfo_Value(tr, 'B_MUTE', mute and 0 or 1)
+  end
+  if id ~= 'master' then
+    local solo = reaper.GetMediaTrackInfo_Value(tr, 'I_SOLO') > 0
+    ImGui.SetCursorPos(ctx, bx, 58)
+    if colored_button('S##s' .. id, solo, 0x4FA0F0FF, 26, 20) then
+      reaper.SetMediaTrackInfo_Value(tr, 'I_SOLO', solo and 0 or 2)
+    end
+  end
+  ImGui.SetCursorPos(ctx, bx, 82)
+  ImGui.SetNextItemWidth(ctx, w - 50)
+  local pan = reaper.GetMediaTrackInfo_Value(tr, 'D_PAN')
+  local rp, np = ImGui.SliderDouble(ctx, '##pan' .. id, pan, -1, 1, '')
+  if rp then reaper.SetMediaTrackInfo_Value(tr, 'D_PAN', np) end
+  if ImGui.IsItemHovered(ctx) then
+    ImGui.SetTooltip(ctx, string.format('Pan %d%% (double-click: center)', math.floor(pan * 100 + 0.5)))
+    if ImGui.IsMouseDoubleClicked(ctx, 0) then reaper.SetMediaTrackInfo_Value(tr, 'D_PAN', 0) end
+  end
+  ImGui.SetCursorPos(ctx, bx, 106)
+  ImGui.TextDisabled(ctx, string.format('%.1f dB', db))
+end
+
+local function draw_footer()
+  for ci, col in ipairs(state.columns) do
+    local x = (ci - 1) * (CELL_W + GAP)
+    local playing = col._play ~= nil
+    draw_strip('c' .. ci, column_track(col), x, CELL_W, function() stop_column(ci) end,
+      playing and 'Stop' or ' ')
+  end
+  ImGui.SetCursorPos(ctx, #state.columns * (CELL_W + GAP), 0)
+  ImGui.Dummy(ctx, 1, 1)
+end
+
+-- keyboard --------------------------------------------------------------------
+local function handle_keys()
+  if not ImGui.IsWindowFocused(ctx, ImGui.FocusedFlags_RootAndChildWindows) then return end
+  if ImGui.IsAnyItemActive(ctx) or ImGui.IsPopupOpen(ctx, '', ImGui.PopupFlags_AnyPopupId) then return end
+  local mods = ImGui.GetKeyMods(ctx)
+  local ctrl = (mods & (ImGui.Mod_Ctrl | ImGui.Mod_Super)) ~= 0
+
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_Space, false) then
+    if transport_playing() then reaper.OnStopButton() else start_transport_on_grid() end
+  end
+  local ncols, nsc = #state.columns, #state.scenes
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_UpArrow) then sel.s = math.max(1, (sel.s or 1) - 1) end
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_DownArrow) then sel.s = math.min(nsc, (sel.s or 1) + 1) end
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_LeftArrow) then
+    if sel.kind == 'scene' then sel = { kind = 'cell', c = ncols, s = sel.s }
+    else sel.c = math.max(1, (sel.c or 1) - 1) end
+  end
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_RightArrow) then
+    if sel.kind == 'cell' and (sel.c or 1) >= ncols then sel = { kind = 'scene', s = sel.s }
+    elseif sel.kind == 'cell' then sel.c = (sel.c or 1) + 1 end
+  end
+  if ImGui.IsKeyPressed(ctx, ImGui.Key_Enter, false) or ImGui.IsKeyPressed(ctx, ImGui.Key_KeypadEnter, false) then
+    if sel.kind == 'scene' then launch_scene(sel.s)
+    elseif state.columns[sel.c] then
+      if state.columns[sel.c].slots[sel.s] then launch_clip(sel.c, sel.s) else stop_column(sel.c) end
+    end
+  end
+  if sel.kind == 'cell' and state.columns[sel.c] then
+    local clip = state.columns[sel.c].slots[sel.s]
+    if (ImGui.IsKeyPressed(ctx, ImGui.Key_Delete) or ImGui.IsKeyPressed(ctx, ImGui.Key_Backspace)) and clip then
+      delete_clip(sel.c, sel.s)
+    end
+    if ctrl and ImGui.IsKeyPressed(ctx, ImGui.Key_C) and clip then clipboard = copy_clip(clip) end
+    if ctrl and ImGui.IsKeyPressed(ctx, ImGui.Key_V) and clipboard then
+      set_clip(sel.c, sel.s, copy_clip(clipboard))
+    end
+  end
+end
+
+-- main window -------------------------------------------------------------------
+local function draw_ui()
+  draw_toolbar()
+  ImGui.Spacing(ctx)
+
+  local avail_w, avail_h = ImGui.GetContentRegionAvail(ctx)
+  local grid_w = math.max(100, avail_w - SCENE_W - 6)
+  local mid_h = math.max(60, avail_h - HEADER_H - FOOTER_H - 8)
+  local no_scroll = ImGui.WindowFlags_NoScrollbar | ImGui.WindowFlags_NoScrollWithMouse
+
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_WindowPadding, 0, 0)
+  ImGui.PushStyleVar(ctx, ImGui.StyleVar_ItemSpacing, 6, 2)
+
+  -- row 1: headers
+  if ImGui.BeginChild(ctx, 'hdr', grid_w, HEADER_H, ImGui.ChildFlags_None, no_scroll) then
+    ImGui.SetScrollX(ctx, grid_scroll_x)
+    draw_headers()
+    ImGui.EndChild(ctx)
+  end
+  ImGui.SameLine(ctx)
+  if ImGui.BeginChild(ctx, 'hdr_master', SCENE_W, HEADER_H, ImGui.ChildFlags_None, no_scroll) then
+    ImGui.SetCursorPos(ctx, 8, 6)
+    ImGui.Text(ctx, 'Scenes')
+    ImGui.EndChild(ctx)
+  end
+
+  -- row 2: grid + scenes
+  if ImGui.BeginChild(ctx, 'grid', grid_w, mid_h, ImGui.ChildFlags_None, ImGui.WindowFlags_HorizontalScrollbar) then
+    draw_grid()
+    grid_scroll_x, grid_scroll_y = ImGui.GetScrollX(ctx), ImGui.GetScrollY(ctx)
+    ImGui.EndChild(ctx)
+  end
+  ImGui.SameLine(ctx)
+  if ImGui.BeginChild(ctx, 'scenes', SCENE_W, mid_h, ImGui.ChildFlags_None, no_scroll) then
+    ImGui.SetScrollY(ctx, grid_scroll_y)
+    draw_scenes()
+    ImGui.EndChild(ctx)
+  end
+
+  -- row 3: mixer
+  if ImGui.BeginChild(ctx, 'footer', grid_w, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
+    ImGui.SetScrollX(ctx, grid_scroll_x)
+    draw_footer()
+    ImGui.EndChild(ctx)
+  end
+  ImGui.SameLine(ctx)
+  if ImGui.BeginChild(ctx, 'footer_master', SCENE_W, FOOTER_H, ImGui.ChildFlags_None, no_scroll) then
+    draw_strip('master', reaper.GetMasterTrack(0), 4, SCENE_W - 8, stop_all_clips, 'Stop All Clips')
+    ImGui.EndChild(ctx)
+  end
+
+  ImGui.PopStyleVar(ctx, 2)
+  handle_keys()
+end
+
+------------------------------------------------------------------------------
+-- Main loop
+------------------------------------------------------------------------------
+local function loop()
+  tick_engine()
+
+  push_theme()
+  ImGui.SetNextWindowSize(ctx, 1100, 620, ImGui.Cond_FirstUseEver)
+  local flags = ImGui.WindowFlags_NoScrollbar | ImGui.WindowFlags_NoScrollWithMouse
+  local visible, open = ImGui.Begin(ctx, SCRIPT_NAME, true, flags)
+  if visible then
+    draw_ui()
+    ImGui.End(ctx)
+  end
+  pop_theme()
+
+  if dirty then save_state() end
+  if open then reaper.defer(loop) end
+end
+
+reaper.atexit(function()
+  stop_all_now()
+  if dirty then save_state() end
+end)
+
+math.randomseed(math.floor(reaper.time_precise() * 1000))
+check_project_switch()
+reaper.defer(loop)
