@@ -1,5 +1,5 @@
 -- @description ReaSession - Session-view clip launcher for REAPER
--- @version 0.1.0
+-- @version 0.2.0
 -- @about
 --   A grid of clip slots (columns = REAPER tracks, rows = scenes) with
 --   tempo-synced, quantized clip launching, in the style of a "session view".
@@ -50,6 +50,15 @@ local PALETTE = {
   0x4DC9A0FF, 0x5ED6E0FF, 0x5AA9EEFF, 0x6E7FE8FF, 0x9B78E6FF, 0xD67BDCFF,
   0xEC7FAEFF, 0xC9A27EFF, 0xA8B2BBFF, 0xEDEDEDFF,
 }
+
+local LAUNCH_MODES = { 'Trigger', 'Toggle', 'Gate' }
+local FOLLOW = { 'None', 'Stop', 'Again', 'Next', 'Previous', 'First', 'Last', 'Random', 'Other' }
+
+-- Launchpad palette index for each PALETTE entry (approximate)
+local LP_COLORS = { 5, 9, 13, 13, 17, 21, 29, 33, 37, 41, 49, 53, 57, 9, 1, 3 }
+local LP_PLAYING, LP_EMPTY, LP_SCENE = 21, 0, 1
+
+local CTL_LAYOUTS = { 'Launchpad (Programmer mode)', 'Notes, top row first', 'Notes, bottom row first (APC mini)' }
 
 local C = {
   bg        = 0x1B1B1BFF,
@@ -158,6 +167,19 @@ local src_trash = {}   -- PCM sources waiting to be destroyed
 local was_playing = false
 local last_bpm
 local grid_scroll_x, grid_scroll_y = 0, 0
+local gate_mouse                     -- {c, s} while a Gate clip is held with the mouse
+
+-- undo (ReaSession data only)
+local undo_stack, redo_stack = {}, {}
+local last_saved_str
+local last_change_t = 0
+local UNDO_MAX = 100
+
+-- controller runtime
+local ctl_bank_c, ctl_bank_s = 0, 0
+local ctl_last_seq
+local ctl_leds = {}                  -- [key] = sent value
+local ctl_held = {}                  -- [key] = {c, s} for gate release
 
 local function default_state()
   local st = { version = 1, quantize = 5, stop_with_transport = true, sample_sync = true,
@@ -166,21 +188,50 @@ local function default_state()
   return st
 end
 
+local function normalize_state(st)
+  st.columns = st.columns or {}
+  st.scenes = st.scenes or {}
+  for _, col in ipairs(st.columns) do col.slots = col.slots or {} end
+  if not QUANT[st.quantize or 0] then st.quantize = 5 end
+  if st.sample_sync == nil then st.sample_sync = true end
+  st.ctl = st.ctl or {}
+  local ctl = st.ctl
+  if ctl.enabled == nil then ctl.enabled = false end
+  ctl.layout = ctl.layout or 1
+  ctl.in_dev = ctl.in_dev or -1
+  ctl.out_dev = ctl.out_dev or -1
+  ctl.base = ctl.base or 0
+  return st
+end
+
 local function mark_dirty() dirty = true end
 
-local function save_state()
-  reaper.SetProjExtState(0, EXT_SECTION, 'state', serialize(state))
+local function write_ext(s)
+  reaper.SetProjExtState(0, EXT_SECTION, 'state', s)
+  last_saved_str = s
   dirty = false
+end
+
+local function save_state()
+  local s = serialize(state)
+  if s == last_saved_str then dirty = false return end
+  local now = reaper.time_precise()
+  -- coalesce rapid edits (e.g. dragging a slider) into one undo step
+  if last_saved_str and now - last_change_t > 0.5 then
+    undo_stack[#undo_stack + 1] = last_saved_str
+    if #undo_stack > UNDO_MAX then table.remove(undo_stack, 1) end
+  end
+  redo_stack = {}
+  last_change_t = now
+  write_ext(s)
 end
 
 local function load_state()
   local rv, s = reaper.GetProjExtState(0, EXT_SECTION, 'state')
-  state = (rv == 1 and deserialize(s)) or default_state()
-  state.columns = state.columns or {}
-  state.scenes = state.scenes or {}
-  for _, col in ipairs(state.columns) do col.slots = col.slots or {} end
-  if not QUANT[state.quantize or 0] then state.quantize = 5 end
-  if state.sample_sync == nil then state.sample_sync = true end
+  state = normalize_state((rv == 1 and deserialize(s)) or default_state())
+  last_saved_str = serialize(state)
+  undo_stack, redo_stack = {}, {}
+  ctl_bank_c, ctl_bank_s = 0, 0
   sel = { kind = 'cell', c = 1, s = 1 }
 end
 
@@ -319,6 +370,11 @@ local function new_clip(file, name)
   local looks_like_loop = confident and len >= bar_secs * 0.45
   clip.loop = looks_like_loop or is_midi
   clip.warp = looks_like_loop and not is_midi
+  clip.mode = 1        -- LAUNCH_MODES index
+  clip.quant = 0       -- 0 = global, else QUANT index
+  clip.follow = 1      -- FOLLOW index
+  local bars = clip.warp and (len * clip.bpm / 60 / qn_per_bar()) or (len / bar_secs)
+  clip.follow_bars = math.max(1, math.floor(bars + 0.5))
   return clip
 end
 
@@ -390,8 +446,8 @@ end
 
 -- Next quantization point at/after `now`.
 -- Returns: target time, start of the bar before it (for SWS bar alignment), align-able?
-local function next_quant_time(now)
-  local q = QUANT[state.quantize]
+local function next_quant_time(now, qidx)
+  local q = QUANT[qidx or state.quantize] or QUANT[state.quantize]
   if q.kind == 'none' then return now, now, false end
   if q.kind == 'qn' then
     local qn = reaper.TimeMap2_timeToQN(0, now)
@@ -421,14 +477,19 @@ local function start_transport_on_grid()
 end
 
 -- When should a launch/stop happen? Starts the transport if necessary.
-local function launch_time()
+local function launch_time(qidx)
   if not transport_playing() then
     local t = start_transport_on_grid()
     return { t = t, prev_bar = t, align = false, created = t }
   end
   local now = now_pos()
-  local t, prev_bar, align = next_quant_time(now)
+  local t, prev_bar, align = next_quant_time(now, qidx)
   return { t = t, prev_bar = prev_bar, align = align, created = now }
+end
+
+local function clip_quant(clip)
+  if clip and clip.quant and clip.quant > 0 and QUANT[clip.quant] then return clip.quant end
+  return state.quantize
 end
 
 local function launch_clip(ci, s, lt)
@@ -436,7 +497,7 @@ local function launch_clip(ci, s, lt)
   local clip = slot_clip(col, s)
   if not clip then return end
   if not ensure_source(clip) then return end
-  lt = lt or launch_time()
+  lt = lt or launch_time(clip_quant(clip))
   cancel_pending(col)
   col._pending = { action = 'launch', slot = s, t = lt.t, prev_bar = lt.prev_bar,
                    align = lt.align, created = lt.created }
@@ -448,8 +509,82 @@ local function stop_column(ci, lt)
   cancel_pending(col)
   if not col._play then return end
   if not transport_playing() then stop_play(col) return end
-  lt = lt or launch_time()
+  lt = lt or launch_time(clip_quant(slot_clip(col, col._play.slot)))
   col._pending = { action = 'stop', t = lt.t, created = lt.created }
+end
+
+-- User "press" on a clip: honours the clip's launch mode.
+local function trigger_clip(ci, s)
+  local col = state.columns[ci]
+  local clip = slot_clip(col, s)
+  if not clip then stop_column(ci) return end
+  local mode = LAUNCH_MODES[clip.mode or 1]
+  local pend = col._pending
+  local playing_this = col._play and col._play.slot == s
+  local stopping = pend and pend.action == 'stop' and not pend.follow
+  if mode == 'Toggle' and playing_this and not stopping then
+    stop_column(ci)
+  else
+    launch_clip(ci, s)
+  end
+end
+
+-- User "release" (mouse up / note off): only matters for Gate clips.
+local function release_clip(ci, s)
+  local col = state.columns[ci]
+  local clip = slot_clip(col, s)
+  if not clip or LAUNCH_MODES[clip.mode or 1] ~= 'Gate' then return end
+  local pend = col._pending
+  if (col._play and col._play.slot == s) or (pend and pend.action == 'launch' and pend.slot == s) then
+    stop_column(ci)
+  end
+end
+
+local function pick_follow_slot(col, s, action)
+  local n = #state.scenes
+  local filled = {}
+  for i = 1, n do if col.slots[i] then filled[#filled + 1] = i end end
+  if #filled == 0 then return nil end
+  if action == 'Again' then return s
+  elseif action == 'Next' then
+    for k = 1, n do local i = (s - 1 + k) % n + 1 if col.slots[i] then return i end end
+  elseif action == 'Previous' then
+    for k = 1, n do local i = (s - 1 - k) % n + 1 if col.slots[i] then return i end end
+  elseif action == 'First' then return filled[1]
+  elseif action == 'Last' then return filled[#filled]
+  elseif action == 'Random' then return filled[math.random(#filled)]
+  elseif action == 'Other' then
+    if #filled == 1 then return filled[1] end
+    local others = {}
+    for _, i in ipairs(filled) do if i ~= s then others[#others + 1] = i end end
+    return others[math.random(#others)]
+  end
+end
+
+-- Called when a clip actually starts at project time t_start.
+local function schedule_follow(col, s, clip, t_start)
+  local action = FOLLOW[clip.follow or 1]
+  if not action or action == 'None' then return end
+  local bars = clip.follow_bars or 1
+  if bars <= 0 then return end
+  local qn0 = reaper.TimeMap2_timeToQN(0, t_start)
+  local t = reaper.TimeMap2_QNToTime(0, qn0 + bars * qn_per_bar())
+  local _, m = reaper.TimeMap2_timeToBeats(0, t)
+  m = math.floor(m or 0)
+  local on_bar = false
+  for _, mm in ipairs({ m, m + 1 }) do
+    local ms = reaper.TimeMap2_beatsToTime(0, 0, mm)
+    if math.abs(t - ms) < 0.002 then on_bar, t, m = true, ms, mm break end
+  end
+  local prev_bar = on_bar and reaper.TimeMap2_beatsToTime(0, 0, m - 1) or t
+  if action == 'Stop' then
+    col._pending = { action = 'stop', t = t, created = t_start, follow = true }
+    return
+  end
+  local target = pick_follow_slot(col, s, action)
+  if not target then return end
+  col._pending = { action = 'launch', slot = target, t = t, prev_bar = prev_bar,
+                   align = state.sample_sync and on_bar, created = t_start, follow = true }
 end
 
 local function launch_scene(s)
@@ -509,7 +644,7 @@ local function tick_engine()
       -- transport jumped backwards (loop / seek): reschedule
       if now < pend.created - 0.05 then
         if pend.preview then stop_preview(pend.preview) pend.preview = nil end
-        local t, prev_bar, align = next_quant_time(now)
+        local t, prev_bar, align = next_quant_time(now, clip_quant(slot_clip(col, pend.slot)))
         pend.t, pend.prev_bar, pend.align, pend.created = t, prev_bar, align, now
       end
       if pend.action == 'launch' then
@@ -527,8 +662,11 @@ local function tick_engine()
             if p and not preview_alive_pos(p) then p = nil end
             stop_play(col)
             if not p then p = start_preview(col, clip, now - pend.t, false) end
-            if p then col._play = { slot = pend.slot, preview = p, pos = 0 } end
             col._pending = nil
+            if p then
+              col._play = { slot = pend.slot, preview = p, pos = 0, t0 = pend.t }
+              schedule_follow(col, pend.slot, clip, pend.t)
+            end
           end
         end
       elseif now >= pend.t then
@@ -682,6 +820,247 @@ local function clip_to_arrangement(ci, s)
   reaper.Undo_EndBlock('ReaSession: insert clip into arrangement', -1)
 end
 
+------------------------------------------------------------------------------
+-- Undo / redo (snapshots of the serialized state)
+------------------------------------------------------------------------------
+-- Swap in a snapshot while keeping playing clips running where they still exist.
+local function restore_snapshot(str)
+  local new = deserialize(str)
+  if not new then return false end
+  normalize_state(new)
+  for ci, ncol in ipairs(new.columns) do
+    local ocol = state.columns[ci]
+    if ocol and ocol.guid == ncol.guid then
+      ncol._track = ocol._track
+      for s, nclip in pairs(ncol.slots) do
+        local oclip = ocol.slots[s]
+        if oclip and oclip.file == nclip.file then
+          nclip._src, nclip._len, nclip._missing = oclip._src, oclip._len, oclip._missing
+          oclip._src = nil -- ownership moves to the restored clip
+        end
+      end
+      local p = ocol._play
+      if p then
+        local nclip, oclip = ncol.slots[p.slot], ocol.slots[p.slot]
+        if nclip and oclip and nclip.file == oclip.file then ncol._play = p ocol._play = nil end
+      end
+      local pend = ocol._pending
+      if pend and (pend.action == 'stop' or ncol.slots[pend.slot]) then
+        ncol._pending = pend ocol._pending = nil
+      end
+    end
+  end
+  -- Stop whatever could not be carried over. Sources of old clips are left alive on purpose:
+  -- a stopping preview may still reference them (small leak, but never a dangling pointer).
+  for _, ocol in ipairs(state.columns) do
+    cancel_pending(ocol)
+    stop_play(ocol)
+  end
+  state = new
+  return true
+end
+
+local function undo()
+  local prev = undo_stack[#undo_stack]
+  if not prev then return end
+  if dirty then save_state() prev = undo_stack[#undo_stack] end
+  table.remove(undo_stack)
+  redo_stack[#redo_stack + 1] = last_saved_str
+  if restore_snapshot(prev) then write_ext(prev) end
+  last_change_t = 0
+end
+
+local function redo()
+  local nxt = table.remove(redo_stack)
+  if not nxt then return end
+  undo_stack[#undo_stack + 1] = last_saved_str
+  if restore_snapshot(nxt) then write_ext(nxt) end
+  last_change_t = 0
+end
+
+------------------------------------------------------------------------------
+-- MIDI controller (input via REAPER's global MIDI history, LEDs via SendMIDIMessageToHardware)
+------------------------------------------------------------------------------
+local CTL_ROWS, CTL_COLS = 8, 8
+
+local function ctl_clamp_bank()
+  ctl_bank_c = clamp(ctl_bank_c, 0, math.max(0, #state.columns - 1))
+  ctl_bank_s = clamp(ctl_bank_s, 0, math.max(0, #state.scenes - 1))
+end
+
+-- Map an incoming message to a control. kind = 'note' | 'cc'
+local function ctl_map(kind, num)
+  local layout = state.ctl.layout
+  if layout == 1 then
+    -- Launchpad Programmer mode: pads 11..88 (row 1 = bottom), right column 19..89, top row CC 91..98
+    if num >= 91 and num <= 98 then
+      if num == 91 then return { what = 'nav', dc = 0, ds = -1 }
+      elseif num == 92 then return { what = 'nav', dc = 0, ds = 1 }
+      elseif num == 93 then return { what = 'nav', dc = -1, ds = 0 }
+      elseif num == 94 then return { what = 'nav', dc = 1, ds = 0 }
+      elseif num == 98 then return { what = 'stopall' } end
+      return nil
+    end
+    local row, colm = num // 10, num % 10
+    if row < 1 or row > 8 then return nil end
+    local r = 8 - row -- 0 = top row
+    if colm == 9 then return { what = 'scene', r = r } end
+    if colm >= 1 and colm <= 8 then return { what = 'clip', r = r, c = colm - 1 } end
+    return nil
+  end
+  if kind ~= 'note' then return nil end
+  local i = num - (state.ctl.base or 0)
+  if i < 0 then return nil end
+  if i < CTL_ROWS * CTL_COLS then
+    local row, c = i // CTL_COLS, i % CTL_COLS
+    local r = (layout == 3) and (CTL_ROWS - 1 - row) or row
+    return { what = 'clip', r = r, c = c }
+  elseif i < CTL_ROWS * CTL_COLS + CTL_ROWS then
+    local row = i - CTL_ROWS * CTL_COLS
+    local r = (layout == 3) and (CTL_ROWS - 1 - row) or row
+    return { what = 'scene', r = r }
+  elseif i == CTL_ROWS * CTL_COLS + CTL_ROWS then
+    return { what = 'stopall' }
+  end
+end
+
+local function ctl_handle(status, d1, d2)
+  local typ = status & 0xF0
+  local kind, pressed
+  if typ == 0x90 then kind, pressed = 'note', d2 > 0
+  elseif typ == 0x80 then kind, pressed = 'note', false
+  elseif typ == 0xB0 then kind, pressed = 'cc', d2 > 0
+  else return end
+  local key = kind .. d1
+  local m = ctl_map(kind, d1)
+  if not m then return end
+  if m.what == 'clip' then
+    local ci, s = m.c + 1 + ctl_bank_c, m.r + 1 + ctl_bank_s
+    if pressed then
+      if state.columns[ci] and s <= #state.scenes then
+        trigger_clip(ci, s)
+        ctl_held[key] = { ci, s }
+      end
+    elseif ctl_held[key] then
+      release_clip(ctl_held[key][1], ctl_held[key][2])
+      ctl_held[key] = nil
+    end
+  elseif not pressed then
+    return
+  elseif m.what == 'scene' then
+    local s = m.r + 1 + ctl_bank_s
+    if s <= #state.scenes then launch_scene(s) end
+  elseif m.what == 'nav' then
+    ctl_bank_c, ctl_bank_s = ctl_bank_c + m.dc, ctl_bank_s + m.ds
+    ctl_clamp_bank()
+  elseif m.what == 'stopall' then
+    stop_all_clips()
+  end
+end
+
+local function ctl_poll()
+  if not state.ctl.enabled or not reaper.MIDI_GetRecentInputEvent then ctl_last_seq = nil return end
+  local events, newest = {}, nil
+  for idx = 0, 127 do
+    local seq, buf, _, dev = reaper.MIDI_GetRecentInputEvent(idx)
+    if not seq or seq == 0 or (ctl_last_seq and seq <= ctl_last_seq) then break end
+    newest = newest or seq
+    local dev_idx = (dev or 0) & 0xFFFF
+    if state.ctl.in_dev < 0 or dev_idx == state.ctl.in_dev then
+      events[#events + 1] = buf
+    end
+    if not ctl_last_seq then break end -- first poll: only latch, ignore old history
+  end
+  if newest then
+    if ctl_last_seq then
+      for i = #events, 1, -1 do
+        local buf = events[i]
+        if #buf >= 3 then ctl_handle(buf:byte(1), buf:byte(2), buf:byte(3)) end
+      end
+    end
+    ctl_last_seq = newest
+  end
+end
+
+local function nearest_palette_index(col)
+  local r, g, b = (col >> 24) & 0xFF, (col >> 16) & 0xFF, (col >> 8) & 0xFF
+  local best, bd = 1, math.huge
+  for i, pc in ipairs(PALETTE) do
+    local pr, pg, pb = (pc >> 24) & 0xFF, (pc >> 16) & 0xFF, (pc >> 8) & 0xFF
+    local d = (r - pr) ^ 2 + (g - pg) ^ 2 + (b - pb) ^ 2
+    if d < bd then best, bd = i, d end
+  end
+  return best
+end
+
+local function ctl_send(key, status, num, val)
+  local e = ctl_leds[key]
+  if e and e[1] == status and e[2] == num and e[3] == val then return end
+  ctl_leds[key] = { status, num, val }
+  reaper.SendMIDIMessageToHardware(state.ctl.out_dev, string.char(status, num, val))
+end
+
+-- returns value, channel (0 = static, 1 = flash, 2 = pulse; Launchpad convention)
+local function ctl_cell_led(ci, s)
+  local col = state.columns[ci]
+  if not col or s > #state.scenes then return 0, 0 end
+  local clip = col.slots[s]
+  local pend = col._pending
+  local playing = col._play and col._play.slot == s
+  local queued = pend and pend.action == 'launch' and pend.slot == s and not pend.follow
+  local stopping = pend and pend.action == 'stop' and playing and not pend.follow
+  local lp = state.ctl.layout == 1
+  if not clip then return 0, 0 end
+  if queued or stopping then return lp and LP_PLAYING or 2, lp and 1 or 0 end
+  if playing then return lp and LP_PLAYING or 1, lp and 2 or 0 end
+  if lp then return LP_COLORS[nearest_palette_index(clip.color or PALETTE[1])] or 3, 0 end
+  return 5, 0
+end
+
+local function ctl_update_leds()
+  if not state.ctl.enabled or state.ctl.out_dev < 0 then return end
+  ctl_clamp_bank()
+  local lp = state.ctl.layout == 1
+  for r = 0, CTL_ROWS - 1 do
+    local s = r + 1 + ctl_bank_s
+    for c = 0, CTL_COLS - 1 do
+      local val, ch = ctl_cell_led(c + 1 + ctl_bank_c, s)
+      local num
+      if lp then num = (8 - r) * 10 + c + 1
+      else
+        local row = (state.ctl.layout == 3) and (CTL_ROWS - 1 - r) or r
+        num = (state.ctl.base or 0) + row * CTL_COLS + c
+      end
+      if num <= 127 then ctl_send('p' .. num, 0x90 | ch, num, val) end
+    end
+    -- scene button
+    local scene_val = 0
+    if s <= #state.scenes then
+      scene_val = lp and LP_SCENE or 0
+      for _, col in ipairs(state.columns) do
+        if col._play and col._play.slot == s then scene_val = lp and LP_PLAYING or 1 break end
+      end
+    end
+    if lp then
+      ctl_send('s' .. r, 0xB0, (8 - r) * 10 + 9, scene_val)
+    else
+      local row = (state.ctl.layout == 3) and (CTL_ROWS - 1 - r) or r
+      local num = (state.ctl.base or 0) + CTL_ROWS * CTL_COLS + row
+      if num <= 127 then ctl_send('s' .. r, 0x90, num, scene_val) end
+    end
+  end
+end
+
+local function ctl_clear_leds()
+  if state and state.ctl and state.ctl.out_dev >= 0 then
+    for _, e in pairs(ctl_leds) do
+      local base_status = ((e[1] & 0xF0) == 0xB0) and 0xB0 or 0x90
+      reaper.SendMIDIMessageToHardware(state.ctl.out_dev, string.char(base_status, e[2], 0))
+    end
+  end
+  ctl_leds = {}
+end
+
 local function update_live_preview(col, s, clip)
   if col._play and col._play.slot == s then
     local p = col._play.preview
@@ -809,6 +1188,96 @@ local function draw_toolbar()
   if ImGui.Button(ctx, '+ Scene') then insert_scene(#state.scenes + 1) end
 
   ImGui.SameLine(ctx, 0, 14)
+  ImGui.BeginDisabled(ctx, #undo_stack == 0)
+  if ImGui.Button(ctx, 'Undo') then undo() end
+  ImGui.EndDisabled(ctx)
+  ImGui.SameLine(ctx)
+  ImGui.BeginDisabled(ctx, #redo_stack == 0)
+  if ImGui.Button(ctx, 'Redo') then redo() end
+  ImGui.EndDisabled(ctx)
+
+  ImGui.SameLine(ctx, 0, 14)
+  if colored_button('Controller', state.ctl.enabled, C.accent) then ImGui.OpenPopup(ctx, 'controller') end
+  if ImGui.BeginPopup(ctx, 'controller') then
+    local ctl = state.ctl
+    if not reaper.MIDI_GetRecentInputEvent then
+      ImGui.TextColored(ctx, C.missing, 'Needs REAPER 6.x+ with MIDI_GetRecentInputEvent.')
+    end
+    local re, en = ImGui.Checkbox(ctx, 'Enable MIDI controller', ctl.enabled)
+    if re then
+      if not en then ctl_clear_leds() end
+      ctl.enabled = en mark_dirty()
+    end
+    ImGui.SetNextItemWidth(ctx, 240)
+    if ImGui.BeginCombo(ctx, 'Layout', CTL_LAYOUTS[ctl.layout] or '?') then
+      for i, name in ipairs(CTL_LAYOUTS) do
+        if ImGui.Selectable(ctx, name, i == ctl.layout) then ctl_clear_leds() ctl.layout = i mark_dirty() end
+      end
+      ImGui.EndCombo(ctx)
+    end
+    -- input device
+    local in_label = 'Any enabled input'
+    if ctl.in_dev >= 0 then
+      local ok, nm = reaper.GetMIDIInputName(ctl.in_dev, '')
+      in_label = ok and nm or ('Device ' .. ctl.in_dev)
+    end
+    ImGui.SetNextItemWidth(ctx, 240)
+    if ImGui.BeginCombo(ctx, 'Input', in_label) then
+      if ImGui.Selectable(ctx, 'Any enabled input', ctl.in_dev < 0) then ctl.in_dev = -1 mark_dirty() end
+      for i = 0, reaper.GetNumMIDIInputs() - 1 do
+        local ok, nm = reaper.GetMIDIInputName(i, '')
+        if ok then
+          if ImGui.Selectable(ctx, nm .. '##in' .. i, ctl.in_dev == i) then ctl.in_dev = i mark_dirty() end
+        end
+      end
+      ImGui.EndCombo(ctx)
+    end
+    -- output device
+    local out_label = 'None (no LEDs)'
+    if ctl.out_dev >= 0 then
+      local ok, nm = reaper.GetMIDIOutputName(ctl.out_dev, '')
+      out_label = ok and nm or ('Device ' .. ctl.out_dev)
+    end
+    ImGui.SetNextItemWidth(ctx, 240)
+    if ImGui.BeginCombo(ctx, 'Output (LEDs)', out_label) then
+      if ImGui.Selectable(ctx, 'None (no LEDs)', ctl.out_dev < 0) then ctl_clear_leds() ctl.out_dev = -1 mark_dirty() end
+      for i = 0, reaper.GetNumMIDIOutputs() - 1 do
+        local ok, nm = reaper.GetMIDIOutputName(i, '')
+        if ok then
+          if ImGui.Selectable(ctx, nm .. '##out' .. i, ctl.out_dev == i) then
+            ctl_clear_leds() ctl.out_dev = i mark_dirty()
+          end
+        end
+      end
+      ImGui.EndCombo(ctx)
+    end
+    if ctl.layout ~= 1 then
+      ImGui.SetNextItemWidth(ctx, 100)
+      local rb, nb2 = ImGui.InputInt(ctx, 'First note', ctl.base or 0)
+      if rb then ctl_clear_leds() ctl.base = clamp(nb2, 0, 127) mark_dirty() end
+      ImGui.TextDisabled(ctx, 'Pads: 64 notes from First note, then 8 scene notes, then Stop All.')
+    else
+      ImGui.TextDisabled(ctx, 'Put the Launchpad in Programmer mode. Arrows move the view,')
+      ImGui.TextDisabled(ctx, 'right column launches scenes, top-right button stops all clips.')
+    end
+    ImGui.Separator(ctx)
+    ImGui.Text(ctx, string.format('View: columns %d-%d, scenes %d-%d',
+      ctl_bank_c + 1, ctl_bank_c + CTL_COLS, ctl_bank_s + 1, ctl_bank_s + CTL_ROWS))
+    if ImGui.ArrowButton(ctx, '##bl', ImGui.Dir_Left) then ctl_bank_c = ctl_bank_c - 1 ctl_clamp_bank() end
+    ImGui.SameLine(ctx)
+    if ImGui.ArrowButton(ctx, '##br', ImGui.Dir_Right) then ctl_bank_c = ctl_bank_c + 1 ctl_clamp_bank() end
+    ImGui.SameLine(ctx)
+    if ImGui.ArrowButton(ctx, '##bu', ImGui.Dir_Up) then ctl_bank_s = ctl_bank_s - 1 ctl_clamp_bank() end
+    ImGui.SameLine(ctx)
+    if ImGui.ArrowButton(ctx, '##bd', ImGui.Dir_Down) then ctl_bank_s = ctl_bank_s + 1 ctl_clamp_bank() end
+    ImGui.SameLine(ctx)
+    if ImGui.Button(ctx, 'Refresh LEDs') then ctl_leds = {} end
+    ImGui.TextDisabled(ctx, 'Tip: in REAPER Preferences > MIDI Devices, enable the input')
+    ImGui.TextDisabled(ctx, '"for control messages" so pads do not play armed tracks.')
+    ImGui.EndPopup(ctx)
+  end
+
+  ImGui.SameLine(ctx, 0, 14)
   if ImGui.Button(ctx, 'Options') then ImGui.OpenPopup(ctx, 'options') end
   if ImGui.BeginPopup(ctx, 'options') then
     local r1, v1 = ImGui.Checkbox(ctx, 'Stop clips when transport stops', state.stop_with_transport)
@@ -912,6 +1381,37 @@ local function clip_menu(ci, s, clip)
     if ImGui.SmallButton(ctx, '/2') then clip.bpm = clip.bpm / 2 mark_dirty() update_live_preview(col, s, clip) end
   end
 
+  ImGui.Separator(ctx)
+  ImGui.SetNextItemWidth(ctx, 120)
+  if ImGui.BeginCombo(ctx, 'Launch mode', LAUNCH_MODES[clip.mode or 1]) then
+    for i, name in ipairs(LAUNCH_MODES) do
+      if ImGui.Selectable(ctx, name, i == (clip.mode or 1)) then clip.mode = i mark_dirty() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  ImGui.SetNextItemWidth(ctx, 120)
+  local qlabel = (clip.quant or 0) > 0 and QUANT[clip.quant].label or 'Global'
+  if ImGui.BeginCombo(ctx, 'Quantize', qlabel) then
+    if ImGui.Selectable(ctx, 'Global', (clip.quant or 0) == 0) then clip.quant = 0 mark_dirty() end
+    for i, q in ipairs(QUANT) do
+      if ImGui.Selectable(ctx, q.label, i == clip.quant) then clip.quant = i mark_dirty() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  ImGui.SetNextItemWidth(ctx, 120)
+  if ImGui.BeginCombo(ctx, 'Follow action', FOLLOW[clip.follow or 1]) then
+    for i, name in ipairs(FOLLOW) do
+      if ImGui.Selectable(ctx, name, i == (clip.follow or 1)) then clip.follow = i mark_dirty() end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  if (clip.follow or 1) > 1 then
+    ImGui.SetNextItemWidth(ctx, 120)
+    local rf, fb = ImGui.DragDouble(ctx, 'after (bars)', clip.follow_bars or 1, 0.05, 0.25, 256, '%.2f')
+    if rf then clip.follow_bars = fb mark_dirty() end
+  end
+
+  ImGui.Separator(ctx)
   ImGui.SetNextItemWidth(ctx, 120)
   local db = lin_to_db(clip.gain or 1)
   local r4, ndb = ImGui.SliderDouble(ctx, 'Gain (dB)', db, -60, 12, '%.1f')
@@ -950,8 +1450,9 @@ local function draw_cell(dl, ci, s, col)
 
   local is_playing = col._play and col._play.slot == s
   local pend = col._pending
-  local queued_launch = pend and pend.action == 'launch' and pend.slot == s
-  local queued_stop = pend and pend.action == 'stop' and is_playing
+  local queued_launch = pend and pend.action == 'launch' and pend.slot == s and not pend.follow
+  local queued_stop = pend and pend.action == 'stop' and is_playing and not pend.follow
+  local follow_next = pend and pend.follow and pend.action == 'launch' and pend.slot == s and not is_playing
 
   if clip then
     local base = clip.color or PALETTE[1]
@@ -976,8 +1477,17 @@ local function draw_cell(dl, ci, s, col)
     local tcol = luminance(bg) > 0.55 and C.text_dark or 0xFFFFFFFF
     ImGui.DrawList_AddText(dl, x1 + TRI_W + 5, y1 + 5, tcol, clip._missing and ('? ' .. clip.name) or clip.name)
     ImGui.DrawList_PopClipRect(dl)
-    -- loop marker
+    -- loop marker / mode markers
     if clip.loop then ImGui.DrawList_AddCircleFilled(dl, x2 - 5, y1 + 5, 2, shade(tcol, 0.8)) end
+    if (clip.follow or 1) > 1 then
+      ImGui.DrawList_AddTriangleFilled(dl, x2 - 9, y2 - 9, x2 - 9, y2 - 3, x2 - 4, y2 - 6, shade(tcol, 0.8))
+    end
+    if (clip.mode or 1) > 1 then
+      ImGui.DrawList_AddRect(dl, x1 + TRI_W - 1, y1 + 1, x1 + TRI_W + 1, y2 - 1, shade(tcol, 0.8))
+    end
+    if follow_next then
+      ImGui.DrawList_AddRect(dl, x1 + 1, y1 + 1, x2 - 1, y2 - 1, C.queued, 2, 0, 1)
+    end
     -- progress
     if is_playing then
       local len = clip._len or 0
@@ -1003,11 +1513,16 @@ local function draw_cell(dl, ci, s, col)
   if ImGui.IsItemClicked(ctx, 0) then
     sel = { kind = 'cell', c = ci, s = s }
     if on_button then
-      if clip then launch_clip(ci, s) else stop_column(ci) end
+      if clip then
+        trigger_clip(ci, s)
+        gate_mouse = { ci, s }
+      else
+        stop_column(ci)
+      end
     end
   end
   if hovered and ImGui.IsMouseDoubleClicked(ctx, 0) and not on_button then
-    if clip then launch_clip(ci, s) else browse_file_into(ci, s) end
+    if clip then trigger_clip(ci, s) else browse_file_into(ci, s) end
   end
   if hovered and clip then
     ImGui.SetTooltip(ctx, clip.name .. (clip._missing and '\n(file missing)' or '') ..
@@ -1062,6 +1577,19 @@ local function draw_grid()
       if not col then break end
       draw_cell(dl, ci, s, col)
     end
+  end
+  -- controller view box
+  if state.ctl.enabled then
+    ctl_clamp_bank()
+    local wx, wy = ImGui.GetWindowPos(ctx)
+    local sx, sy = ImGui.GetScrollX(ctx), ImGui.GetScrollY(ctx)
+    local c2 = math.min(#state.columns, ctl_bank_c + CTL_COLS)
+    local s2 = math.min(#state.scenes, ctl_bank_s + CTL_ROWS)
+    local bx1 = wx - sx + ctl_bank_c * (CELL_W + GAP) - 1
+    local by1 = wy - sy + ctl_bank_s * (CELL_H + GAP) - 1
+    local bx2 = wx - sx + c2 * (CELL_W + GAP) - GAP + 1
+    local by2 = wy - sy + s2 * (CELL_H + GAP) - GAP + 1
+    ImGui.DrawList_AddRect(dl, bx1, by1, bx2, by2, C.accent, 3, 0, 2)
   end
   ImGui.SetCursorPos(ctx, #state.columns * (CELL_W + GAP), #state.scenes * (CELL_H + GAP))
   ImGui.Dummy(ctx, 1, 1)
@@ -1170,6 +1698,11 @@ local function handle_keys()
   local mods = ImGui.GetKeyMods(ctx)
   local ctrl = (mods & (ImGui.Mod_Ctrl | ImGui.Mod_Super)) ~= 0
 
+  if ctrl and ImGui.IsKeyPressed(ctx, ImGui.Key_Z) then
+    if (mods & ImGui.Mod_Shift) ~= 0 then redo() else undo() end
+    return
+  end
+  if ctrl and ImGui.IsKeyPressed(ctx, ImGui.Key_Y) then redo() return end
   if ImGui.IsKeyPressed(ctx, ImGui.Key_Space, false) then
     if transport_playing() then reaper.OnStopButton() else start_transport_on_grid() end
   end
@@ -1187,7 +1720,7 @@ local function handle_keys()
   if ImGui.IsKeyPressed(ctx, ImGui.Key_Enter, false) or ImGui.IsKeyPressed(ctx, ImGui.Key_KeypadEnter, false) then
     if sel.kind == 'scene' then launch_scene(sel.s)
     elseif state.columns[sel.c] then
-      if state.columns[sel.c].slots[sel.s] then launch_clip(sel.c, sel.s) else stop_column(sel.c) end
+      trigger_clip(sel.c, sel.s)
     end
   end
   if sel.kind == 'cell' and state.columns[sel.c] then
@@ -1262,6 +1795,11 @@ end
 ------------------------------------------------------------------------------
 local function loop()
   tick_engine()
+  ctl_poll()
+  if gate_mouse and not ImGui.IsMouseDown(ctx, 0) then
+    release_clip(gate_mouse[1], gate_mouse[2])
+    gate_mouse = nil
+  end
 
   push_theme()
   ImGui.SetNextWindowSize(ctx, 1100, 620, ImGui.Cond_FirstUseEver)
@@ -1273,11 +1811,13 @@ local function loop()
   end
   pop_theme()
 
+  ctl_update_leds()
   if dirty then save_state() end
   if open then reaper.defer(loop) end
 end
 
 reaper.atexit(function()
+  ctl_clear_leds()
   stop_all_now()
   if dirty then save_state() end
 end)

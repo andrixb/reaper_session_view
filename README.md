@@ -23,7 +23,17 @@ A session-view clip launcher for REAPER, written as a Lua ReaScript. Columns are
 - To stop a column, click its ■ in an empty slot or its **Stop** button. **Stop All Clips** stops every column.
 - Right-click a clip to set its name, colour, loop, warp, original tempo and gain, or to insert it into the arrangement.
 - Drag clips between slots to move them. Hold Alt or Ctrl while dragging to copy.
-- Keys: Space plays and stops, the arrow keys move the selection, Enter launches, Delete removes a clip, Ctrl+C/V copy and paste.
+- Clip options include a launch mode (Trigger, Toggle or Gate), a quantize value that overrides the global one, and a follow action (Next, Random and others) that fires after N bars.
+- Keys: Space plays and stops, the arrow keys move the selection, Enter launches, Delete removes a clip, Ctrl+C/V copy and paste, Ctrl+Z / Ctrl+Shift+Z undo and redo.
+
+### MIDI controller
+
+Click **Controller** in the toolbar, enable it, then pick a layout, an input and an output (the output drives the LEDs).
+
+- **Launchpad (Programmer mode):** an 8x8 grid of clips, the right column launches scenes, the top arrows move the view, and the top-right button stops all clips. LEDs show clip colours; playing clips pulse green and queued clips flash.
+- **Notes layouts** (top row first, or bottom row first like the APC mini): 64 consecutive notes from a first note you choose, then 8 scene notes, then Stop All.
+- An orange box on the grid shows which part the controller covers.
+- In REAPER's Preferences → MIDI Devices, enable the controller's input "for control messages", so the pads don't also play armed tracks.
 
 The layout is saved in the project file (`.rpp`).
 
@@ -35,8 +45,4 @@ The layout is saved in the project file (`.rpp`).
 
 ## Roadmap
 
-- Record into slots
-- MIDI clips
-- MIDI or OSC controller support (e.g. a Launchpad-style grid)
-- Clip start and end points, and loop sections
-- Follow actions
+See [ROADMAP.md](ROADMAP.md).
