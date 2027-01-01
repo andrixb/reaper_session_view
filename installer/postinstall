@@ -1,0 +1,113 @@
+#!/bin/bash
+# Installs ReaSession for the user who runs the installer (macOS Installer runs this as root).
+#   1. copies the scripts to ~/Library/Application Support/REAPER/Scripts/ReaSession
+#   2. adds its three actions to REAPER (reaper-kb.ini, saved first as reaper-kb.ini.before-reasession)
+#   3. if the user agrees, binds L and Cmd+Home, only where those keys are free
+# REAPER rewrites reaper-kb.ini itself, so steps 2 and 3 wait until REAPER is closed.
+#
+# For testing: RS_HOME=<folder> uses that folder as the home folder, shows no dialogs, does not wait
+# for REAPER, and answers the key question with RS_KEYS ("Bind keys" or "No").
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+FILES="$HERE/files"
+
+USER_NAME="$(stat -f%Su /dev/console)"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "root" ]; then USER_NAME="$USER"; fi
+USER_ID="$(id -u "$USER_NAME")"
+HOME_DIR="${RS_HOME:-$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory | awk '{print $2}')}"
+RES="$HOME_DIR/Library/Application Support/REAPER"
+DEST="$RES/Scripts/ReaSession"
+KB="$RES/reaper-kb.ini"
+
+as_user() {
+  if [ "$(id -u)" = "0" ]; then launchctl asuser "$USER_ID" sudo -u "$USER_NAME" "$@"; else "$@"; fi
+}
+
+# ask "message" "button,button,..." -> the button clicked (the last button is the default)
+ask() {
+  if [ -n "$RS_HOME" ]; then
+    echo "[dialog] $1" >&2
+    case "$2" in *"Bind keys"*) echo "$RS_KEYS" ;; *) echo "OK" ;; esac
+    return
+  fi
+  local buttons
+  buttons="$(echo "$2" | sed 's/[^,][^,]*/"&"/g')"
+  as_user osascript -e "button returned of (display dialog \"$1\" with title \"ReaSession\" buttons {$buttons} default button $(echo "$2" | awk -F, '{print NF}'))" 2>/dev/null
+}
+say() { ask "$1" "OK" >/dev/null; }
+
+# 1. the scripts ---------------------------------------------------------------------------------
+mkdir -p "$DEST/reasession"
+rm -f "$DEST"/reasession/*.lua
+cp -R "$FILES/." "$DEST/"
+find "$DEST" -name '._*' -delete
+chown "$USER_NAME" "$RES" "$RES/Scripts" 2>/dev/null
+chown -R "$USER_NAME" "$DEST" 2>/dev/null
+
+missing=""
+ls "$RES/UserPlugins"/reaper_imgui* >/dev/null 2>&1 || missing="$missing\n• ReaImGui"
+ls "$RES/UserPlugins"/reaper_sws* >/dev/null 2>&1 || missing="$missing\n• SWS"
+
+# 2. the actions, with REAPER closed ---------------------------------------------------------------
+while as_user pgrep -x REAPER >/dev/null && [ -z "$RS_HOME" ]; do
+  choice="$(ask "ReaSession is copied into REAPER's Scripts folder.\n\nTo add its actions to REAPER, quit REAPER now, then click Continue." "Skip,Continue")"
+  if [ "$choice" != "Continue" ]; then
+    say "The actions were not added. Run the installer again with REAPER closed, or load ReaSession.lua from Scripts/ReaSession in REAPER's Actions window."
+    exit 0
+  fi
+done
+
+touch "$KB"
+[ -f "$KB.before-reasession" ] || cp "$KB" "$KB.before-reasession"
+# REAPER may write the file with CRLF line ends: edit it with LF, then put them back
+crlf=0
+grep -q $'\r$' "$KB" && crlf=1
+tr -d '\r' < "$KB" > "$KB.tmp" && mv "$KB.tmp" "$KB"
+
+# the command ID of a script: the one REAPER already has for it, or a new one
+action_id() {
+  local file="$1" new="$2" id
+  id="$(grep -E "^SCR [0-9]+ 0 RS[^ ]+ .* \"?ReaSession/$file\"?\$" "$KB" | head -1 | awk '{print $4}')"
+  if [ -z "$id" ]; then
+    id="RS$new"
+    local path="ReaSession/$file"
+    case "$path" in *" "*) path="\"$path\"" ;; esac
+    echo "SCR 4 0 $id \"Custom: $file\" $path" >> "$KB"
+  fi
+  echo "_$id"
+}
+MAIN="$(action_id "ReaSession.lua" REASESSION_MAIN)"
+TOGGLE="$(action_id "ReaSession - Show or hide the grid.lua" REASESSION_TOGGLE)"
+COPY="$(action_id "ReaSession - Copy selected items to a new scene.lua" REASESSION_COPY)"
+
+# 3. keys --------------------------------------------------------------------------------------------
+# bind "flags key" command: only if the key is unbound or disabled (bound to 0) in the main section
+bound=""
+skipped=""
+bind() {
+  local key="$1" cmd="$2" label="$3" line
+  line="$(grep -E "^KEY $key [^ ]+ 0([[:space:]]|\$)" "$KB" | head -1)"
+  if [ -n "$line" ]; then
+    local current
+    current="$(echo "$line" | awk '{print $4}')"
+    if [ "$current" = "$cmd" ]; then bound="$bound\n• $label"; return; fi
+    if [ "$current" != "0" ]; then skipped="$skipped\n• $label (already used)"; return; fi
+    grep -vE "^KEY $key 0 0([[:space:]]|\$)" "$KB" > "$KB.tmp" && mv "$KB.tmp" "$KB"
+  fi
+  echo "KEY $key $cmd 0" >> "$KB"
+  bound="$bound\n• $label"
+}
+choice="$(ask "Bind Logic's Live Loops keys in REAPER?\n\nL: show or hide the grid\nCmd+Home: copy the selected items to a new scene\n\nKeys that already do something else are left alone." "No,Bind keys")"
+if [ "$choice" = "Bind keys" ]; then
+  bind "1 76" "$TOGGLE" "L: show or hide the grid"
+  bind "9 36" "$COPY" "Cmd+Home: copy selected items to a new scene"
+fi
+if [ "$crlf" = 1 ]; then sed $'s/$/\r/' "$KB" > "$KB.tmp" && mv "$KB.tmp" "$KB"; fi
+chown "$USER_NAME" "$KB" "$KB.before-reasession" 2>/dev/null
+
+msg="ReaSession is installed.\n\nIn REAPER, open the Actions window and run \\\"ReaSession\\\"."
+[ -n "$bound" ] && msg="$msg\n\nKeys:$bound"
+[ -n "$skipped" ] && msg="$msg\n\nNot bound:$skipped"
+[ -n "$missing" ] && msg="$msg\n\nReaSession also needs, from Extensions > ReaPack > Browse packages:$missing"
+say "$msg"
+exit 0

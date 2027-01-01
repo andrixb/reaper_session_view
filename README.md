@@ -17,6 +17,14 @@ ReaSession was made to go with [ReaPertino](https://github.com/mtunix/reapertino
 
 ## Install
 
+**Mac installer:** open `ReaSession-<version>.pkg` and follow the steps. It:
+
+- copies ReaSession into REAPER's Scripts folder
+- adds its three actions (it asks you to quit REAPER for this)
+- offers to bind **L** and **Cmd+Home**. Keys that already do something else are left alone, and your key settings are saved first as `reaper-kb.ini.before-reasession`.
+
+The package isn't signed. If macOS refuses to open it, go to *System Settings → Privacy & Security* and click *Open Anyway*. Run it again to update.
+
 **With ReaPack:** *Extensions → ReaPack → Import repositories…* and paste
 
 ```
@@ -167,4 +175,4 @@ The grid is saved in the project file. Layout, zoom and panel choices apply to a
 
 ## Releasing
 
-Raise `@version` and `@changelog` in the header of `ReaSession.lua`, then run `python3 tools/make_index.py` to rewrite `index.xml`. Commit, tag the commit `v<version>` (for example `v0.5.0`) and push both, because the index links the files at that tag.
+Raise `@version` and `@changelog` in the header of `ReaSession.lua`, then run `python3 tools/make_index.py` to rewrite `index.xml`. For the Mac installer, run `tools/build_pkg.sh`, which writes `dist/ReaSession-<version>.pkg`. Commit, tag the commit `v<version>` (for example `v0.5.0`) and push both, because the index links the files at that tag.
