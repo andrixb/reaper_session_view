@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<index version="1" name="ReaSession">
+  <category name="Various">
+    <reapack name="ReaSession.lua" type="script" desc="ReaSession: Live Loops grid and session view for REAPER">
+      <metadata>
+        <description><![CDATA[# ReaSession
+A grid of cells for REAPER, in the style of Logic Pro's Live Loops (tracks in rows, scenes in
+columns) or of a session view (tracks in columns). Cells play audio or MIDI in time with the
+project, through their track. Takes the colours of ReaPertino when it is installed.
+
+Requires ReaImGui (0.9 or newer) and SWS (2.13 or newer), both from ReaPack.]]></description>
+        <link rel="website">https://github.com/andrixb/reaper_session_view</link>
+      </metadata>
+      <version name="0.5.0" author="andrixb" time="2027-01-01T12:37:49Z">
+        <changelog><![CDATA[Live Loops layout (tracks in rows, scenes in columns), inspector, Logic 13 keys
+Colours from ReaPertino (Dark 13 or Classic) when it is installed
+MIDI clips: play through the track's instrument, edit in the MIDI editor, record
+Waveforms and notes in the cells; queued cells; selecting several cells
+Scene follow actions, tempo and time signature per scene
+Copy selected items to a new scene; copy playing cells to a scene
+Fades, clipboard between projects, copy imported files into the project
+Launchpad Programmer mode by SysEx; the controller can follow the Live Loops layout]]></changelog>
+        <source file="ReaSession.lua" main="main">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/ReaSession.lua</source>
+        <source file="ReaSession - Copy selected items to a new scene.lua" main="main">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/ReaSession%20-%20Copy%20selected%20items%20to%20a%20new%20scene.lua</source>
+        <source file="ReaSession - Show or hide the grid.lua" main="main">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/ReaSession%20-%20Show%20or%20hide%20the%20grid.lua</source>
+        <source file="reasession/arrange.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/arrange.lua</source>
+        <source file="reasession/controller.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/controller.lua</source>
+        <source file="reasession/engine.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/engine.lua</source>
+        <source file="reasession/look.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/look.lua</source>
+        <source file="reasession/midiedit.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/midiedit.lua</source>
+        <source file="reasession/record.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/record.lua</source>
+        <source file="reasession/sources.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/sources.lua</source>
+        <source file="reasession/state.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/state.lua</source>
+        <source file="reasession/tracks.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/tracks.lua</source>
+        <source file="reasession/ui.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/ui.lua</source>
+        <source file="reasession/ui_grid.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/ui_grid.lua</source>
+        <source file="reasession/ui_keys.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/ui_keys.lua</source>
+        <source file="reasession/ui_menus.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/ui_menus.lua</source>
+        <source file="reasession/ui_panels.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/ui_panels.lua</source>
+        <source file="reasession/util.lua">https://github.com/andrixb/reaper_session_view/raw/v0.5.0/reasession/util.lua</source>
+      </version>
+    </reapack>
+  </category>
+</index>

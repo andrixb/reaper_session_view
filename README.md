@@ -1,73 +1,170 @@
 # ReaSession
 
-A session-view clip launcher for REAPER, written as a Lua ReaScript. Columns are REAPER tracks and rows are scenes. Clips launch in time with the project, stretch to its tempo, and play through their column's track.
+A grid of loops for REAPER, in the style of Logic Pro's Live Loops. Each row is a REAPER track and each column is a scene. A cell holds an audio or MIDI clip. Clips start on the beat or bar, follow the project tempo and play through their track, so its effects, instrument and mixer settings apply.
+
+There are two layouts:
+
+- **Live Loops** (the default): tracks in rows, scenes in columns, square cells with a trigger in the middle, as in Logic Pro.
+- **Session**: tracks in columns and scenes in rows, with a mixer underneath, as in Ableton Live.
+
+ReaSession was made to go with [ReaPertino](https://github.com/mtunix/reapertino), the Logic Pro-style theme for REAPER. If ReaPertino is installed, ReaSession uses its colours (Dark 13 or Classic) and its Logic 13 keys. It also works without ReaPertino, with a built-in dark look.
 
 ## Requirements
 
-- REAPER 6.x or 7.x
-- [ReaImGui](https://github.com/cfillion/reaimgui) 0.9 or newer (install with ReaPack)
-- [SWS extension](https://www.sws-extension.org) 2.13 or newer (install with ReaPack)
+- REAPER 6 or 7 (tested with 7.x on macOS)
+- [ReaImGui](https://github.com/cfillion/reaimgui) 0.9 or newer, from ReaPack
+- [SWS](https://www.sws-extension.org) 2.13 or newer, from ReaPack
 
 ## Install
 
-1. Copy `ReaSession.lua` into your REAPER `Scripts` folder, or clone this repo there.
-2. In REAPER, open **Actions → Show action list → New action → Load ReaScript…** and select `ReaSession.lua`.
-3. Run the action. You can dock the window like any other.
+**With ReaPack:** *Extensions → ReaPack → Import repositories…* and paste
 
-## Usage
+```
+https://github.com/andrixb/reaper_session_view/raw/main/index.xml
+```
 
-- **+ Track** adds a column with a new track. **+ From selected** adds a column for each selected track.
-- Drag audio files from Finder onto slots, or right-click a slot to load a file or import the selected timeline item.
-- Click a clip's ▶ or double-click the clip to launch it. Launches wait for the next quantize point.
-- Click ▶ on a scene to launch its whole row. Columns with no clip in that row stop.
-- To stop a column, click its ■ in an empty slot or its **Stop** button. **Stop All Clips** stops every column.
-- Right-click a clip to set its name, colour, loop, warp, original tempo and gain, or to insert it into the arrangement.
-- Drag clips between slots to move them. Hold Alt or Ctrl while dragging to copy.
-- Clip options include a launch mode (Trigger, Toggle or Gate), a quantize value that overrides the global one, and a follow action (Next, Random and others) that fires after N bars.
-- Keys: Space plays and stops, the arrow keys move the selection, Enter launches, Delete removes a clip, Ctrl+C/V copy and paste, Ctrl+Z / Ctrl+Shift+Z undo and redo.
+Then find "ReaSession" in *Extensions → ReaPack → Browse packages* and install it. This gives you three actions:
 
-### Clip editor
+| Action | What it does |
+|---|---|
+| ReaSession | Opens the grid |
+| ReaSession - Show or hide the grid | Opens the grid, or hides and shows it while it keeps playing. Bind it to **L** for the Logic key. |
+| ReaSession - Copy selected items to a new scene | Logic's "Copy to Live Loops Scene". Bind it to **Cmd+Home**, so it also works while you're in the arrangement. |
 
-Click **Clip** in the second toolbar row (or choose *Edit clip* in a clip's right-click menu) to swap the mixer for the clip editor. It shows the selected clip's waveform:
-- Drag the green (start) and red (end) markers. They snap to beats; hold Shift for free positioning.
-- Set start and length numerically, transpose in semitones, and toggle reverse, loop and warp.
-- *Fit tempo* sets the clip tempo so the section is a whole number of bars. *Snap to bars* rounds the section length to whole bars.
+**By hand:** copy `ReaSession.lua`, the `reasession` folder and the two helper scripts into a folder inside REAPER's `Scripts` folder. Then load the three `.lua` files with *Actions → Show action list → New action → Load ReaScript…*.
 
-Changes to a playing clip apply straight away, and the clip stays in time.
+## First steps
 
-### Arrangement
+1. Run **ReaSession**. The window can be docked like any other.
+2. **+ Track** adds a row, either for a new track, for the selected tracks or for every track in the project.
+3. Drag audio or MIDI files from the Finder or the Media Explorer onto cells. You can also right-click an empty cell and choose *Load file…*, *Take selected item* or *New MIDI clip*.
+4. Click the triangle in a cell to play it. It starts at the next quantize point, which you choose in the control bar (a bar by default). Click the triangle at the top of a scene column to play every cell in that scene. Tracks with nothing in that scene stop.
+5. Press **Space** to stop the transport. The squares at the end of each row stop that track, and the square in the corner stops them all.
 
-- **Arrangement Rec:** while it's on, every clip you launch is also written to its track on the REAPER timeline, so a live performance becomes an arrangement.
-- **Export scenes:** lays all scenes, or a single scene from its right-click menu, one after another on the timeline, starting at the bar of the edit cursor. Each scene lasts as long as its longest clip.
-- **Scene tempo:** a scene whose name contains a tempo, such as "Drop 140 BPM", sets the project tempo when launched.
+## The grid
 
-### Recording
+- **Click** a cell's trigger to play it, or to stop it if its launch mode is Toggle. Clicking elsewhere in the cell selects it.
+- **Shift-click** selects a range of cells and **Cmd-click** adds a cell to the selection. What you set in the inspector applies to every selected cell.
+- **Alt-click** queues a cell. Queued cells all start together with the next cell or scene you play, as in Logic. One queued cell per track.
+- **Double-click** a cell to open it in the editor, or in the MIDI editor if it's a MIDI clip.
+- **Drag** cells to move them. Hold **Alt** to copy.
+- **Right-click** a cell, a track header or a scene for more: colour, replace, insert into the arrangement, show in the Media Explorer, record input, duplicate scene, and so on.
+- **Cmd+mouse wheel** zooms. *View → Wide cells* gives wider cells (Ctrl+Alt+Z).
 
-1. Arm a column with its **R** button. Pick the input in the column header's right-click menu (Record input), and turn on monitoring with **I** if you want to hear the input.
-2. Choose a length in the toolbar's **Rec** box (Open, or 1 to 16 bars).
-3. Click the ● in an empty slot. Recording starts at the next quantize point; if the transport is stopped, it starts after one bar of pre-roll.
-4. Fixed-length recordings end by themselves. Open recordings end at the next quantize point after you click the slot again.
-5. The take is trimmed, glued to a new file, loaded into the slot and starts looping straight away. The temporary item is removed from the arrangement.
+A cell shows its waveform or notes, a ring for its progress, and small signs when it loops, has a follow action or uses a launch mode other than Trigger.
 
-Turn off *Preferences → Recording → Prompt to save/delete/rename new files*, or REAPER shows a dialog after every recording.
+Track headers have mute, solo, record-arm (**R**) and input monitoring (**I**) buttons, plus a volume fader with a level meter.
 
-### MIDI controller
+## Inspector (I)
 
-Click **Controller** in the toolbar, enable it, then pick a layout, an input and an output (the output drives the LEDs).
+The inspector on the left shows what's selected.
 
-- **Launchpad (Programmer mode):** an 8x8 grid of clips, the right column launches scenes, the top arrows move the view, and the top-right button stops all clips. LEDs show clip colours; playing clips pulse green and queued clips flash.
-- **Notes layouts** (top row first, or bottom row first like the APC mini): 64 consecutive notes from a first note you choose, then 8 scene notes, then Stop All.
-- An orange box on the grid shows which part the controller covers.
-- In REAPER's Preferences → MIDI Devices, enable the controller's input "for control messages", so the pads don't also play armed tracks.
+- **Cell:** name, colour, loop, follow tempo (with ×2 and /2 for the clip tempo), transpose, gain, launch mode (Trigger, Toggle or Gate), its own quantize value, fade-in and fade-out, and a follow action (Next, Previous, Random, Again, Stop and others) after a number of bars.
+- **Scene:** name, tempo, time signature and a scene follow action (the next scene, the first, a random one and so on after a number of bars). A tempo or time signature is set on the timeline when the scene starts.
+- **Track:** name, colour, record input, effects, and a button to stop it.
 
-The layout is saved in the project file (`.rpp`).
+## Editor (E)
+
+The editor at the bottom shows the selected cell.
+
+- **Audio:** the waveform, with a green start marker and a red end marker that snap to beats (hold Shift to place them freely). There are also fields for start, length and transpose, and switches for reverse, loop and follow tempo. *Fit tempo* sets the clip tempo so the section is a whole number of bars, and *Snap to bars* rounds the section to whole bars. Changes to a playing clip apply straight away and stay in time.
+- **MIDI:** the notes, and *Open in MIDI editor*.
+
+## MIDI clips
+
+MIDI clips play through the track's instrument. To make one, right-click an empty cell and choose *New MIDI clip* with a length of 1 to 8 bars. To change one, double-click it.
+
+Either way the clip opens in REAPER's own MIDI editor. When you close the MIDI editor, or click **Done editing MIDI** in the control bar, the notes are saved to a `.mid` file in the project's media folder and the cell uses it. **Discard** throws the changes away.
+
+## Recording
+
+1. Arm a track with its **R** button. Choose its input by right-clicking the track header (*Record input*; MIDI inputs are there too). Turn on **I** if you want to hear the input.
+2. Choose a length in the control bar's recording box: Open, or 1 to 16 bars.
+3. Click an empty cell on the armed track. Recording starts at the next quantize point. If the transport is stopped, you get one bar of count-in first.
+4. Fixed-length recordings end by themselves. Open recordings end at the next quantize point after you click the cell again.
+5. The recording goes into the cell and starts playing. The temporary item is removed from the arrangement.
+
+Turn off *Preferences → Recording → Prompt to save/delete/rename new files*, or REAPER asks after every recording.
+
+## From the grid to the arrangement and back
+
+- **Performance recording** (the round button in the control bar, **Ctrl+P**): while it's on, everything that plays in the grid is also written to the tracks in the arrangement, so a performance becomes an arrangement. Cells that are already playing when you turn it on are written from that moment.
+- **Scene → To arrangement**, or *Options → Export all scenes to the arrangement*: places scenes one after another on the timeline, starting at the edit cursor.
+- *Insert into arrangement at edit cursor* (in a cell's right-click menu) places one pass of a cell.
+- **Copy selected items to a new scene** (**Cmd+Home**): select items in the arrangement, one or more per track, and this makes a scene of them. The leftmost item on each track goes into that track's row. If a track isn't in the grid yet, a row is added for it. If the items are inside a region, the scene takes the region's name. Audio items keep the part of the file they play, and MIDI items become `.mid` files.
+- **Copy playing cells here** (**Cmd+Page Up**, or a scene's right-click menu) copies whatever is playing into the selected scene.
+
+## MIDI controller
+
+Open **Controller** in the control bar and turn on *Use a MIDI controller*. Then pick a layout, an input and an output (the output lights the pads).
+
+- **Launchpad** (X, Mini MK3, Pro MK3): ReaSession switches it to Programmer mode and back when you close the grid. The 8×8 pads play cells, the side buttons play scenes, the arrows move the view and the top-right button stops everything. Pads show the clip colours. Playing cells pulse and queued cells flash.
+- **Notes layouts** (top row first, or bottom row first like the APC mini): 64 notes in a row from a first note you choose, then 8 scene notes, then stop all.
+- *Tracks in rows, like the Live Loops grid* turns the pad grid to match the Live Loops layout. The side buttons then stop tracks, and the arrows move the view in the direction they point on screen.
+- An outline on the grid shows which part the controller covers.
+
+In *Preferences → MIDI Devices*, enable the controller's input "for control messages", so the pads don't also play into armed tracks.
+
+## Keys
+
+These are Logic Pro 13's Live Loops keys, the same ones ReaPertino uses. On Windows and Linux, read Ctrl for Cmd. The keys work while the ReaSession window has the focus.
+
+| Key | Action |
+|---|---|
+| Return | Play the selected cells |
+| Alt+Return | Queue the selected cells |
+| Alt+Cmd+Return | Play the selected scene |
+| Ctrl+Cmd+Return | Restart the selected cells |
+| Space | Play / stop the transport |
+| Arrows | Move the selection (Shift: extend it) |
+| Alt+Left / Alt+Right | Select the previous / next scene |
+| Shift+P | Select the playing cells |
+| Cmd+A | Select every cell that holds a clip |
+| Cmd+C / Cmd+X / Cmd+V | Copy / cut / paste cells (this works between projects too) |
+| Delete | Delete the selected cells |
+| Cmd+Z / Shift+Cmd+Z | Undo / redo (ReaSession's own, separate from REAPER's) |
+| Cmd+Page Down | Insert an empty scene |
+| Cmd+Page Up | Copy the playing cells into the selected scene |
+| Cmd+Home | Copy the selected arrangement items into a new scene |
+| Ctrl+P | Performance recording on / off |
+| Ctrl+Alt+Z | Wide cells |
+| I / E / X | Inspector / editor / mixer (Session layout) |
+| L | Hide the grid (see the helper action above) |
+| Esc | Clear the queue; press again to select only the focused cell |
+
+## Options
+
+Under **Options** in the control bar:
+
+- Stop clips when the transport stops
+- Sample-accurate starts on bar lines (SWS)
+- Play a clip right after recording it
+- Copy imported files into the project folder
+- New clips take the colour of their track
+
+If REAPER's *Stop playback at end of project* is on, the transport stops as soon as it passes the last item, and so do the clips. In a project that's still empty, they stop straight away. ReaSession warns you when this happens, and *Options* has a button to turn the preference off.
+
+The grid is saved in the project file. Layout, zoom and panel choices apply to all projects.
 
 ## How it works
 
-- Clips play through SWS `CF_Preview` objects routed to each column's track.
-- With bar quantization, the script uses `D_MEASUREALIGN` so clips start exactly on the bar line. Other quantize values poll the play position and correct the start offset so the clip stays in phase.
-- Warp changes the playback rate to `project BPM / clip BPM` and preserves pitch.
+- Clips play through SWS `CF_Preview` objects sent to their track. MIDI clips reach the track's instrument this way too.
+- With bar quantization, clips start exactly on the bar line (`D_MEASUREALIGN`). With other quantize values ReaSession corrects the start offset so the clip stays in time.
+- Follow tempo changes the playback rate to project tempo ÷ clip tempo and keeps the pitch.
+- MIDI editing uses a temporary item after the end of the project, which is removed afterwards.
 
-## Roadmap
+## Known limitations
 
-See [ROADMAP.md](ROADMAP.md).
+- Without bar quantization, a launch can be up to one screen frame (~30 ms) late. The start offset is corrected so the clip stays in time.
+- Loop and repeat jumps in REAPER's transport move queued launches, but clips that are already playing keep running.
+- Recording leaves the raw take next to the finished file in the project's media folder. *File → Clean current project directory* removes it.
+- Undo covers ReaSession's own data, not track changes made from the mixer (those are REAPER's).
+- Clip warp markers, MIDI overdub and "capture" are not there yet. See [ROADMAP.md](ROADMAP.md).
+
+## Tests
+
+`python3 tests/smoke.py` (macOS) starts a separate REAPER with its own settings folder in `tests/.sandbox`, runs ReaSession in it and checks playback, queueing, scene follow, every view, editing, undo, the arrangement functions, MIDI editing, MIDI recording and hiding. It needs ReaImGui and SWS installed in your REAPER, which it copies. It never changes your REAPER settings or projects. The master is muted, and clicking, typing and the look of the window still need a person.
+
+## Releasing
+
+Raise `@version` and `@changelog` in the header of `ReaSession.lua`, then run `python3 tools/make_index.py` to rewrite `index.xml`. Commit, tag the commit `v<version>` (for example `v0.5.0`) and push both, because the index links the files at that tag.
